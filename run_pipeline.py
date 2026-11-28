@@ -58,7 +58,9 @@ TCT_ABLATION_MODELS = ["CATT+TCT-noConsistency", "CATT+TCT-noLatePenalty", "CATT
                        "CATT+Smooth", "TCN+Smooth", "LSTM+Smooth", "Transformer+Smooth",
                        # published consistency / filtering baselines
                        "Transformer+MVC", "Transformer+Mono", "Transformer+Kalman",
-                       "TCN+MVC", "TCN+Mono", "TCN+Kalman"]
+                       "TCN+MVC", "TCN+Mono", "TCN+Kalman",
+                       # the multi-view paper's own backbone: alone, full method, + smoothing
+                       "TGRN", "TGRN+MVC", "TGRN+Smooth"]
 SCANIA_DATA = REPO / "SCANIA-Component-X" / "data"
 SCANIA_LFS = ["train_operational_readouts.csv", "validation_operational_readouts.csv", "test_operational_readouts.csv"]
 

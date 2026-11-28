@@ -64,19 +64,24 @@ TCT_ABLATION = {
     "CATT+TCT-lambda3": dict(TCT, consistency=3.0),         # stronger consistency weight
 }
 # Published consistency / filtering baselines (decisive experiment: does simple causal smoothing
-# match learned consistency methods?). Weight 1.0 for every loss term (same as TCT's default).
-#   MVC    multi-view consistency + temporal-ordering constraint, re-implemented from the abstract of
-#          "Multi-View Temporal Structure-Aware Learning for RUL Prediction" (Appl. Sci. 2026,
-#          doi:10.3390/app16178865; full text not accessible) - Transformer backbone as in the paper
-#   Mono   monotonicity (temporal ordering) constraint only: relu(pred_later - pred_earlier)^2
+# match learned consistency methods?).
+#   MVC    multi-view temporal structure-aware learning (Li, Xia & Liu, Appl. Sci. 2026, 16, 8865):
+#          shifted views (+-k cycles of the same trajectory), variance consistency loss and margin
+#          ordering loss with the paper's values k = 3, lambda1 = 0.1, lambda2 = 0.2, m = 0.5.
+#          TGRN = the paper's dual-branch Transformer-GRN backbone (TGRN+MVC = full method).
+#   Mono   monotonicity constraint (e.g. Avendano et al., Sensors 2022): relu(pred_later - pred_earlier)^2
 #   Kalman causal 2-state constant-velocity Kalman filter on the predictions (classical prognostics)
+MVC_PAPER = dict(mvc_shift=3, mvc_cons=0.1, mvc_order=0.2, mvc_margin=0.5)
 PUBLISHED_BASELINES = {
     f"{arch_name}+{method}": (arch, cfg)
     for arch_name, arch in (("Transformer", "transformer"), ("TCN", "tcn"))
-    for method, cfg in (("MVC", dict(multiview=1.0, monotonic=1.0)),
-                        ("Mono", dict(monotonic=1.0)),
-                        ("Kalman", dict(smoothing="kalman")))
+    for method, cfg in (("MVC", MVC_PAPER), ("Mono", dict(monotonic=1.0)), ("Kalman", dict(smoothing="kalman")))
 }
+PUBLISHED_BASELINES.update({
+    "TGRN": ("tgrn", {}),                        # paper backbone alone
+    "TGRN+MVC": ("tgrn", MVC_PAPER),             # paper's full method
+    "TGRN+Smooth": ("tgrn", dict(smoothing="auto")),  # paper backbone + simple causal smoothing
+})
 # Smoothing-only baselines: the plain model + the same validation-tuned causal smoothing as TCT,
 # without the consistency loss or late penalty. Answers "does TCT add anything beyond smoothing?"
 SMOOTH_ONLY = {

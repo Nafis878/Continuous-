@@ -23,9 +23,9 @@ consistency/ordering methods aim for. A learned consistency loss mainly matters 
 |---|---|---|---|
 | C1 | An open, fixed protocol for continuous RUL evaluation (step-1 windows, every test window, validation-only selection, 5 seeds, Friedman/Nemenyi + Holm-corrected Wilcoxon), with prognostic metrics (α-accuracy, relative accuracy, prognostic horizon, α-λ) and the TCE metric | `BENCHMARK.md`, `ml_pipeline/`, v1 results | ✅ protocol; prognostic metrics in v2 |
 | C2 | Protocol matters: continuous vs. last-window scoring changes the winner | v1: winner changes on 2/5 CMAPSS/PHM08 sets, Kendall τ 0.52–0.91 | ✅ moderate — report honestly, not as "rankings collapse" |
-| C3 | TCE (consecutive-window consistency) measures something RMSE does not | v1: Spearman(RMSE, TCE) across models −0.43…+0.25 | ✅ (novelty: no such metric found; full-text check of [4] pending) |
+| C3 | TCE (consecutive-window consistency) measures something RMSE does not, and — unlike existing stability metrics — is **calibrated**: 0 for perfect predictions | v1: Spearman(RMSE, TCE) −0.43…+0.25. Li et al. [4] define "uncertainty" (dispersion over ±k-shifted views) and "reliability" R (strict ordering); for perfect predictions on a plateau+decline trajectory R = 0.77 and view variance = 4.6, TCE = 0 (unit test). Their uncertainty formula −mean log(Var+ε) also decreases as variance grows, contradicting their "lower is better" | ✅ — position TCE against [4]'s metrics, not as the first stability metric |
 | C4 | Consistency–accuracy trade-off: causal smoothing cuts TCE on every architecture but costs accuracy near failure | v1 §6: TCE −0.42…−2.61* on 4 archs; RMSE +0.25…+0.51, RMSE≤30 +0.62* (CATT, Transformer) | ✅ |
-| C5 | **Simple smoothing rivals learned temporal-consistency methods** | v1: TCT vs smoothing-only: no TCE difference. v2 adds published-style MVC [4], monotonicity constraint [5], Kalman filter | ⏳ decisive experiment = v2 §8 |
+| C5 | **Simple smoothing rivals learned temporal-consistency methods** | v1: TCT vs smoothing-only: no TCE difference. v2 adds the full MVC method of [4] on its own backbone (TGRN+MVC) and on Transformer/TCN, a monotonicity constraint, and a Kalman filter; [4] compares against no smoothing/filtering baseline | ⏳ decisive experiment = v2 §8, §10 |
 | C6 | A learned consistency loss (TCT) mainly improves near-failure accuracy / late predictions | v1: CATT+TCT vs CATT+Smooth RMSE≤30 −0.61* (uncorrected); ablation: no-consistency → last-window PHM +442* | ⚠️ modest; needs v2 + Holm |
 | C7 | Condition-aware preprocessing matters on multi-regime data | v1 study: clustering FD004 LSTM 17.25→14.91 (best on FD004) | ✅ known technique — supporting evidence only |
 
@@ -48,10 +48,12 @@ ordering losses exist [4][5][6]; smoothing explains its TCE gain).
 
 ## Experiments still needed for Q1
 
-1. **CRB v2 run (Colab T4, ~5.5 h)** — fresh run with predictions saved and prognostic metrics for
-   all models; extended ablation incl. published-style baselines (MVC, Mono, Kalman). Decides C5/C6.
-2. **Full-text check** of [4] (MDPI blocks automated access — download the PDF manually) to make the
-   MVC re-implementation faithful (view generation, loss weights) and confirm TCE novelty.
+1. **CRB v2 run (Colab T4, ~6–6.5 h)** — fresh run with predictions saved, prognostic and stability
+   metrics for all models; extended ablation incl. MVC [4] (faithful, from the full text), its TGRN
+   backbone, Mono, Kalman. Decides C5/C6.
+2. ~~Full-text check of [4]~~ done (2026-11-29): MVC implemented from the paper; note its m
+   inconsistency (Sec. 3.5: 0.1, Table 10: 0.5 — we use 0.5) and that its reported baselines mix
+   copied and re-run numbers (their Sec. 4.3), evaluated on C-MAPSS only, without smoothing baselines.
 3. **N-CMAPSS at native resolution** — current N-CMAPSS uses one row per flight cycle (3–6 test units,
    145–324 windows): too small for conclusions. Options (decision needed, see below).
 4. **Published SOTA models** under the same protocol (e.g. 1–2 recent Transformer/TCN RUL papers) —
@@ -72,7 +74,10 @@ time (≈50× current compute). Options:
 
 - RUL cap (125/100) shapes both RMSE and TCE; report sensitivity to the cap.
 - PHM08 official test labels are hidden → held-out training units.
-- MVC is re-implemented from an abstract until the full text is checked.
+- MVC: implemented from the full text, but [4] does not report patch length, model width, depth or
+  early_len, nor whether its RUL target is capped/standardized; our protocol (window 30, batch 256,
+  early stopping, ≤40 epochs) differs from theirs (window 40, batch 2048, 150 epochs) by design —
+  all models share one protocol.
 - Loss weights (λ, MVC/Mono weights = 1) are not tuned per method except λ (validation-selected).
 - 5 seeds × 10 datasets → 50 pairs per comparison; N-CMAPSS contributes noisy pairs.
 
@@ -99,7 +104,7 @@ and IEEE TR best.
 [1] Saxena et al., Metrics for Offline Evaluation of Prognostic Performance, IJPHM.
 [2] Baptista et al., Revision and implementation of metrics to evaluate the performance of prognostics models, Measurement, 2024.
 [3] Roychoudhury et al., Evaluation of RUL Prediction Algorithms in the Absence of Run-to-Failure Ground Truth Data, PHM Society Europe, 2026.
-[4] Multi-View Temporal Structure-Aware Learning for RUL Prediction, Applied Sciences, 2026, doi:10.3390/app16178865.
+[4] Li, B.; Xia, X.; Liu, Y. Multi-View Temporal Structure-Aware Learning for Remaining Useful Life Prediction. Appl. Sci. 2026, 16, 8865, doi:10.3390/app16178865.
 [5] Wang et al., Uncertainty-Aware Bearing RUL Prediction Based on Conformal Prediction (monotonicity constraint), PHM Society Europe, 2026.
 [6] Wang et al., Degradation manifold dynamic consistency network for probabilistic RUL prediction, NDT&E, 2026.
 [7] Yıldırım et al., A Kalman Filtering Approach for Turbofan Engine RUL Prediction, Machines, 2026.

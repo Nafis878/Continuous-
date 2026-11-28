@@ -260,7 +260,7 @@ def main():
         # 8. Published consistency / filtering methods vs. simple causal smoothing (decisive experiment)
         present = set(ab.model.unique())
         pairs8 = []
-        for base in ("Transformer", "TCN"):
+        for base in ("Transformer", "TCN", "TGRN"):
             for meth in ("MVC", "Mono", "Kalman"):
                 m8 = f"{base}+{meth}"
                 if m8 in present:
@@ -271,8 +271,9 @@ def main():
                 pairs8.append((f"{base}+TCT", f"{base}+MVC"))
         if pairs8:
             rep += ["", "## 8. Published consistency / filtering methods vs. simple causal smoothing", "",
-                    "MVC = multi-view consistency + temporal-ordering constraint (re-implemented from the abstract of "
-                    "Appl. Sci. 2026, doi:10.3390/app16178865); Mono = monotonicity constraint; Kalman = causal "
+                    "MVC = multi-view temporal structure-aware learning (Li, Xia & Liu, Appl. Sci. 2026, 16, 8865: "
+                    "+-3-cycle shifted views, variance consistency + margin ordering loss, paper weights); TGRN = "
+                    "that paper's dual-branch Transformer-GRN backbone; Mono = monotonicity constraint; Kalman = causal "
                     "2-state Kalman filter; Smooth = causal exponential smoothing. Paired over dataset x seed; "
                     "negative diff = first model lower (better); p Holm-corrected over all rows x metrics.", "",
                     "| Comparison | pairs | dRMSE | dRMSE<=30 | dTCE | dLast-PHM |", "|---|---|---|---|---|---|"]
@@ -314,6 +315,24 @@ def main():
         for mdl, r in tab.iterrows():
             rep.append(f"| {mdl} | " + " | ".join("–" if pd.isna(v) else f"{v:.3f}" for v in r.values) + " |")
         res["prognostic_metrics"] = tab.reset_index().to_dict(orient="records")
+
+    # 10. Stability metrics of the multi-view paper vs. TCE
+    sm = [c for c in ("tce", "order_rel_k3", "order_rel_k3_dec", "view_var_k3") if c in df.columns]
+    if len(sm) > 1:
+        has_abl = bool(a.ablation_runs) and Path(a.ablation_runs).exists()
+        allr = pd.concat([df, load(a.ablation_runs)], ignore_index=True) if has_abl else df
+        allr = allr.drop_duplicates(["dataset", "model", "seed"], keep="first")
+        tab = allr.groupby(["model", "dataset"])[sm].mean().groupby("model").mean().sort_values("tce")
+        tab.to_csv(out / "stability_metrics.csv")
+        rep += ["", "## 10. Temporal stability: TCE vs. the multi-view paper's metrics (mean over datasets)", "",
+                "TCE (lower better) is 0 for perfect predictions. R = share of windows with p[t-3] > p[t] > p[t+3] "
+                "(Li et al. 2026; higher better) - cannot reach 1 on the capped plateau even for perfect predictions, "
+                "hence also R on strictly decreasing truth. View variance = mean Var(p[t-3], p[t], p[t+3]) (lower "
+                "better) - nonzero for perfect predictions because the true RUL changes between the windows.", "",
+                "| Model | " + " | ".join(sm) + " |", "|---|" + "---|" * len(sm)]
+        for mdl, r in tab.iterrows():
+            rep.append(f"| {mdl} | " + " | ".join("–" if pd.isna(v) else f"{v:.3f}" for v in r.values) + " |")
+        res["stability_metrics"] = tab.reset_index().to_dict(orient="records")
 
     (out / "stats.json").write_text(json.dumps(res, indent=2, default=float))
     (out / "REPORT.md").write_text("\n".join(rep) + "\n", encoding="utf-8")

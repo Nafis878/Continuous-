@@ -216,7 +216,76 @@ class CATTNet(nn.Module):
         return self.head(torch.cat([h[:, -1], self.pool(h)], dim=-1)).squeeze(-1)
 
 
+# --------------------------------------------------------------------------- #
+# Dual-branch Transformer-GRN backbone (Li, Xia & Liu, Appl. Sci. 2026, 16, 8865)
+# --------------------------------------------------------------------------- #
+
+
+class GRN(nn.Module):
+    """Gated residual network: ELU MLP with a sigmoid gate, residual connection and LayerNorm."""
+
+    def __init__(self, d_in: int, d_hidden: int, d_out: int, dropout: float):
+        super().__init__()
+        self.fc1 = nn.Linear(d_in, d_hidden)
+        self.fc2 = nn.Linear(d_hidden, d_out)
+        self.gate = nn.Linear(d_hidden, d_out)
+        self.skip = nn.Linear(d_in, d_out) if d_in != d_out else nn.Identity()
+        self.drop = nn.Dropout(dropout)
+        self.norm = nn.LayerNorm(d_out)
+
+    def forward(self, x):
+        h = self.drop(F.elu(self.fc1(x)))
+        return self.norm(self.skip(x) + self.fc2(h) * torch.sigmoid(self.gate(h)))
+
+
+class SqueezeExcite(nn.Module):
+    def __init__(self, d: int, r: int = 4):
+        super().__init__()
+        self.fc = nn.Sequential(nn.Linear(d, max(1, d // r)), nn.ReLU(), nn.Linear(max(1, d // r), d), nn.Sigmoid())
+
+    def forward(self, h):
+        return h * self.fc(h)
+
+
+class TGRNNet(nn.Module):
+    """
+    Dual-branch Transformer-GRN of the multi-view RUL paper (Section 3.3, Figure 1): non-overlapping
+    patches (length p) -> linear embedding + learnable positions -> full-sequence Transformer branch
+    (last patch state) and early-period branch on the first N_e patches (mean pooled) -> concat ->
+    2 GRNs -> SE recalibration -> MLP head. The paper does not report p, H, L, heads or early_len;
+    defaults here: p = 5, H = 64, L = 2, 4 heads, N_e = half of the patches.
+    """
+
+    def __init__(self, n_features, seq_len, patch=5, d_model=64, heads=4, layers=2, early_frac=0.5,
+                 dropout=0.1, **_):
+        super().__init__()
+        self.patch = patch
+        self.n_patches = math.ceil(seq_len / patch)
+        self.n_early = max(1, int(round(self.n_patches * early_frac)))
+        self.emb = nn.Linear(patch * n_features, d_model)
+        self.pos = nn.Parameter(torch.randn(1, self.n_patches, d_model) * 0.02)
+        self.enc_full = _transformer(d_model, heads, layers, dropout)
+        self.enc_early = _transformer(d_model, heads, layers, dropout)
+        self.grn1 = GRN(2 * d_model, d_model, d_model, dropout)
+        self.grn2 = GRN(d_model, d_model, d_model, dropout)
+        self.se = SqueezeExcite(d_model)
+        self.head = nn.Sequential(nn.Linear(d_model, d_model), nn.GELU(), nn.Linear(d_model, 1))
+
+    def forward(self, x):
+        b, t, f = x.shape
+        pad = (-t) % self.patch
+        if pad:  # left-pad by repeating the first time step (no artificial zeros)
+            x = torch.cat([x[:, :1].expand(b, pad, f), x], dim=1)
+        z = self.emb(x.reshape(b, -1, self.patch * f))
+        z = z + self.pos[:, : z.size(1)]
+        h_full = self.enc_full(z)[:, -1]
+        h_early = self.enc_early(z[:, : self.n_early]).mean(dim=1)
+        h = self.se(self.grn2(self.grn1(torch.cat([h_full, h_early], dim=-1))))
+        return self.head(h).squeeze(-1)
+
+
 ARCHS = {
+    "tgrn": TGRNNet,
     "lstm": LSTMNet,
     "cnn1d": CNN1DNet,
     "cnn_lstm": CNNLSTMNet,
@@ -310,7 +379,17 @@ class DeepRUL:
                  max_offset: int = 10, late_penalty: float = 0.0, smoothing: str | None = None,
                  monotonic: float = 0.0, multiview: float = 0.0, n_views: int = 2,
                  view_jitter: float = 0.03, view_scale: float = 0.05, view_mask: float = 0.1,
+                 mvc_shift: int = 0, mvc_cons: float = 0.1, mvc_order: float = 0.2, mvc_margin: float = 0.5,
                  device: str | None = None, verbose: bool = False):
+        # Multi-view temporal structure-aware learning (Li, Xia & Liu, Appl. Sci. 2026, 16, 8865),
+        # enabled by mvc_shift = k > 0: views = the same trajectory's windows shifted by -k / +k
+        # cycles (samples without both shifted windows are excluded from the view losses);
+        # L = L_reg(view 0) + mvc_cons * mean Var(mu_-k, mu_0, mu_+k)
+        #   + mvc_order * mean[ReLU(mu_0 - mu_-k + m) + ReLU(mu_+k - mu_0 + m)].
+        # Paper values: k = 3, lambda1 = 0.1, lambda2 = 0.2, m = 0.5 (Table 10; Sec. 3.5 states 0.1).
+        # Losses are expressed in RUL cycles as in the paper; the trainer works on standardized
+        # targets, so they are rescaled to keep the paper's relative weighting.
+        self.mvc_shift, self.mvc_cons, self.mvc_order, self.mvc_margin = mvc_shift, mvc_cons, mvc_order, mvc_margin
         self.monotonic = monotonic
         self.multiview = multiview
         self.n_views = n_views
@@ -370,7 +449,7 @@ class DeepRUL:
         X_t = self._tensor(X)
         y_t = self._tensor((y - self.y_mean) / self.y_std)
         u_t = None
-        if (self.consistency > 0 or self.monotonic > 0) and units is not None:
+        if (self.consistency > 0 or self.monotonic > 0 or self.mvc_shift > 0) and units is not None:
             u_t = self._tensor(np.asarray(units).astype(np.int64), dtype=torch.long)
         has_val = X_val is not None and y_val is not None and len(y_val) > 0
         if has_val:
@@ -405,6 +484,22 @@ class DeepRUL:
                             loss = loss + self.consistency * (dp - dy).pow(2).mean()
                         if self.monotonic > 0:  # later window must not predict more RUL
                             loss = loss + self.monotonic * torch.relu(pj - pred[ok]).pow(2).mean()
+                if self.mvc_shift > 0 and u_t is not None:
+                    k = self.mvc_shift
+                    im, ip = idx - k, idx + k
+                    ok = (im >= 0) & (ip <= n - 1)
+                    im, ip = im.clamp(min=0), ip.clamp(max=n - 1)
+                    ok = ok & (u_t[im] == u_t[idx]) & (u_t[ip] == u_t[idx])
+                    if ok.any():
+                        mu0 = pred[ok]
+                        mu_m = self.net(X_t[im[ok]])  # earlier window -> larger RUL
+                        mu_p = self.net(X_t[ip[ok]])  # later window -> smaller RUL
+                        s = self.y_std
+                        # in cycles: Var scales with s^2 (like the MSE) -> same weight; ReLU terms scale with s
+                        l_cons = torch.stack([mu_m, mu0, mu_p]).var(dim=0, unbiased=False).mean()
+                        l_order = (torch.relu((mu0 - mu_m) * s + self.mvc_margin)
+                                   + torch.relu((mu_p - mu0) * s + self.mvc_margin)).mean()
+                        loss = loss + self.mvc_cons * l_cons + self.mvc_order * l_order / (s * s)
                 if self.multiview > 0:
                     xb = X_t[idx]
                     mv = 0.0

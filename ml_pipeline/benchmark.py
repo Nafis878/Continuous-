@@ -121,7 +121,28 @@ def continuous_metrics(y, p, units) -> dict:
     crit = y <= CRITICAL_RUL
     same = units[1:] == units[:-1]
     tce = np.abs(np.diff(p) - np.diff(y))[same]
+    # Stability metrics of Li, Xia & Liu (Appl. Sci. 2026) on windows shifted by k = 3 cycles:
+    # R = share with p[t-k] > p[t] > p[t+k]; also restricted to strictly decreasing truth (on the
+    # capped plateau even perfect predictions cannot be strictly ordered); view variance =
+    # mean Var(p[t-k], p[t], p[t+k]) (the paper's "uncertainty" uses -log of it; plain variance here).
+    k = 3
+    if len(y) > 2 * k:
+        c = np.arange(k, len(y) - k)
+        okv = (units[c - k] == units[c]) & (units[c + k] == units[c])
+        c = c[okv]
+    else:
+        c = np.zeros(0, dtype=int)
+    if len(c):
+        r_all = (p[c - k] > p[c]) & (p[c] > p[c + k])
+        dec = (y[c - k] > y[c]) & (y[c] > y[c + k])
+        view_var = np.var(np.stack([p[c - k], p[c], p[c + k]]), axis=0)
+    out_stab = {
+        "order_rel_k3": float(r_all.mean()) if len(c) else float("nan"),
+        "order_rel_k3_dec": float(r_all[dec].mean()) if len(c) and dec.any() else float("nan"),
+        "view_var_k3": float(view_var.mean()) if len(c) else float("nan"),
+    }
     return {
+        **out_stab,
         "rmse": float(np.sqrt(mean_squared_error(y, p))),
         "mae": float(mean_absolute_error(y, p)),
         "r2": float(r2_score(y, p)) if len(y) > 1 and np.ptp(y) > 0 else float("nan"),

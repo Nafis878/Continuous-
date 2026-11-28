@@ -48,6 +48,8 @@ while still reporting the classic last-window RMSE / PHM score for comparison wi
 | Relative accuracy | mean of 1 − \|ŷ − y\| / y over windows with y > 0 | ↑ |
 | Prognostic horizon | run-to-failure units only (PHM08, N-CMAPSS): true RUL at the earliest window from which all later predictions stay within ±0.2·cap; mean over units | ↑ |
 | α-λ accuracy | run-to-failure units only: share with \|ŷ − y\| ≤ 0.2·y at λ = 0.5 (half-way to failure) | ↑ |
+| R (k = 3) | ordering reliability of Li et al. 2026: share of windows with ŷ[t−3] > ŷ[t] > ŷ[t+3]; also on strictly decreasing truth only (`order_rel_k3_dec`), since on the capped plateau even perfect predictions cannot be strictly ordered | ↑ |
+| View variance (k = 3) | mean Var(ŷ[t−3], ŷ[t], ŷ[t+3]) — the dispersion behind Li et al.'s “uncertainty”; nonzero even for perfect predictions | ↓ |
 
 Every run also saves its per-window test predictions to `predictions/<dataset>/<model>__s<seed>.npz`
 (arrays `y`, `p`, `u`), so further metrics can be computed without retraining.
@@ -108,7 +110,8 @@ with the same trainer and budget as every other model (all loss weights 1.0):
 
 | Model | Method |
 |---|---|
-| `X+MVC` | multi-view consistency (2 perturbed views: Gaussian jitter σ=0.03, ±5% per-feature scaling, 10% time masking; prediction consistency) + temporal-ordering constraint. **Re-implemented from the abstract** of *Multi-View Temporal Structure-Aware Learning for RUL Prediction* (Appl. Sci. 2026, doi:10.3390/app16178865) — full text not accessible to the authors' tooling; details may differ |
+| `X+MVC` | multi-view temporal structure-aware learning (Li, Xia & Liu, *Appl. Sci.* 2026, 16, 8865), implemented from the full text: views = the same trajectory's windows shifted by ±k cycles (k = 3; samples without both shifts excluded from the view losses), L = MSE(view 0) + 0.1·mean Var(μ₋ₖ, μ₀, μ₊ₖ) + 0.2·mean[ReLU(μ₀ − μ₋ₖ + m) + ReLU(μ₊ₖ − μ₀ + m)], m = 0.5 (Table 10; Sec. 3.5 states 0.1). Losses in RUL cycles as in the paper. Inference on the current window only |
+| `TGRN`, `TGRN+MVC` | the paper's dual-branch Transformer–GRN backbone (patches, full + early branch, 2 GRNs, SE); unreported sizes set to p = 5, H = 64, L = 2, 4 heads, early = half the patches. `TGRN+MVC` = the paper's full method, `TGRN+Smooth` = its backbone + causal smoothing |
 | `X+Mono` | monotonicity constraint: relu(ŷ_later − ŷ_earlier)² for windows of the same unit up to 10 cycles apart |
 | `X+Kalman` | causal 2-state constant-velocity Kalman filter (RUL + degradation rate) on the predictions; process noises chosen on validation |
 | `X+Smooth` | causal exponential smoothing (the TCT smoothing step alone); strength chosen on validation |

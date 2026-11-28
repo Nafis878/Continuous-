@@ -27,9 +27,10 @@ With `RUN_EVERYTHING = True` (default) the notebook runs `run_pipeline.py --all`
 downloaded from NASA automatically (~15 GB, streamed, CRC-checked), then the smoke test, the full
 benchmark on CMAPSS FD001–FD004 + PHM08 + N-CMAPSS DS01/02/03/05/07, and all studies.
 
-**Next run — CRB v2** (the notebook's default, ~5.5 h on a T4): fresh run that saves per-window
-predictions, adds prognostic metrics and the published consistency/filtering baselines (MVC,
-monotonicity constraint, Kalman) — the decisive experiment for the paper. Results go to
+**Next run — CRB v2** (the notebook's default, ~6–6.5 h on a T4): fresh run that saves per-window
+predictions, adds prognostic and stability metrics and the published consistency/filtering baselines
+(the multi-view method of Li et al. 2026 with its own backbone, monotonicity constraint, Kalman) —
+the decisive experiment for the paper. Results go to
 `My Drive/CRB_v2/results`.
 
 ## Results of earlier runs (`results/`)
