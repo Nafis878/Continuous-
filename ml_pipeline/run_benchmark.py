@@ -63,6 +63,20 @@ TCT_ABLATION = {
     "CATT+TCT-lambda0.3": dict(TCT, consistency=0.3),       # weaker consistency weight
     "CATT+TCT-lambda3": dict(TCT, consistency=3.0),         # stronger consistency weight
 }
+# Published consistency / filtering baselines (decisive experiment: does simple causal smoothing
+# match learned consistency methods?). Weight 1.0 for every loss term (same as TCT's default).
+#   MVC    multi-view consistency + temporal-ordering constraint, re-implemented from the abstract of
+#          "Multi-View Temporal Structure-Aware Learning for RUL Prediction" (Appl. Sci. 2026,
+#          doi:10.3390/app16178865; full text not accessible) - Transformer backbone as in the paper
+#   Mono   monotonicity (temporal ordering) constraint only: relu(pred_later - pred_earlier)^2
+#   Kalman causal 2-state constant-velocity Kalman filter on the predictions (classical prognostics)
+PUBLISHED_BASELINES = {
+    f"{arch_name}+{method}": (arch, cfg)
+    for arch_name, arch in (("Transformer", "transformer"), ("TCN", "tcn"))
+    for method, cfg in (("MVC", dict(multiview=1.0, monotonic=1.0)),
+                        ("Mono", dict(monotonic=1.0)),
+                        ("Kalman", dict(smoothing="kalman")))
+}
 # Smoothing-only baselines: the plain model + the same validation-tuned causal smoothing as TCT,
 # without the consistency loss or late penalty. Answers "does TCT add anything beyond smoothing?"
 SMOOTH_ONLY = {
@@ -96,6 +110,8 @@ def make_model(name: str, seed: int, bundle: dict, epochs: int, patience: int):
     for sm_name, (arch, uses_cond, kw) in SMOOTH_ONLY.items():
         registry[sm_name] = (lambda a=arch, c=uses_cond, k=kw:
                              DeepRUL(a, {**k, **(cond if c else {})}, **deep, smoothing="auto"))
+    for pb_name, (arch, cfg) in PUBLISHED_BASELINES.items():
+        registry[pb_name] = (lambda a=arch, c=cfg: DeepRUL(a, {}, **deep, **c))
     if name not in registry:
         raise SystemExit(f"Unknown model {name!r}. Available: {', '.join(registry)}")
     return registry[name]()
@@ -105,7 +121,8 @@ def make_model(name: str, seed: int, bundle: dict, epochs: int, patience: int):
 # Leaderboards
 # --------------------------------------------------------------------------- #
 
-METRICS = ["rmse", "mae", "r2", "rmse_critical", "tce", "phm_per_window", "last_rmse", "last_phm", "val_rmse"]
+METRICS = ["rmse", "mae", "r2", "rmse_critical", "tce", "phm_per_window", "last_rmse", "last_phm", "val_rmse",
+           "alpha_acc", "ra_mean", "ph_mean", "alpha_lambda"]
 
 
 def _fmt(m, s, nd=2):
@@ -177,6 +194,8 @@ def main():
     ap.add_argument("--out", type=Path, default=ROOT / "results" / "benchmark")
     ap.add_argument("--quick", action="store_true", help="smoke test: 1 epoch, subsampled windows, 1 seed")
     ap.add_argument("--fresh", action="store_true", help="ignore existing runs.csv (do not resume)")
+    ap.add_argument("--no-save-predictions", action="store_true",
+                    help="do not save per-window test predictions (OUT/predictions/<dataset>/<model>__s<seed>.npz)")
     args = ap.parse_args()
 
     if args.quick:
@@ -229,7 +248,12 @@ def main():
             row = {"dataset": ds, "model": model_name, "seed": seed}
             try:
                 model = make_model(model_name, seed, bundle, args.epochs, args.patience)
-                row.update(evaluate(model, bundle))
+                res, preds = evaluate(model, bundle, return_predictions=True)
+                row.update(res)
+                if not args.no_save_predictions:
+                    pdir = out / "predictions" / ds
+                    pdir.mkdir(parents=True, exist_ok=True)
+                    np.savez_compressed(pdir / f"{model_name}__s{seed}.npz", **preds)
                 row["backend"] = getattr(model, "backend", "torch" if isinstance(model, DeepRUL) else "sklearn")
                 row["status"] = "ok"
                 last = f" last={row['last_rmse']:.2f}" if "last_rmse" in row else ""

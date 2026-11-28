@@ -44,6 +44,13 @@ while still reporting the classic last-window RMSE / PHM score for comparison wi
 | late_rate | fraction of windows with prediction > truth (late = unsafe) | ↓ |
 | **TCE** | trajectory consistency error: mean \|Δŷ − Δy\| between consecutive windows of a unit | ↓ |
 | Last RMSE / Last PHM | classic last-window RMSE and summed PHM score | ↓ |
+| α-accuracy (α = 0.2) | share of windows with \|ŷ − y\| ≤ 0.2·y (y > 0) — Saxena et al. | ↑ |
+| Relative accuracy | mean of 1 − \|ŷ − y\| / y over windows with y > 0 | ↑ |
+| Prognostic horizon | run-to-failure units only (PHM08, N-CMAPSS): true RUL at the earliest window from which all later predictions stay within ±0.2·cap; mean over units | ↑ |
+| α-λ accuracy | run-to-failure units only: share with \|ŷ − y\| ≤ 0.2·y at λ = 0.5 (half-way to failure) | ↑ |
+
+Every run also saves its per-window test predictions to `predictions/<dataset>/<model>__s<seed>.npz`
+(arrays `y`, `p`, `u`), so further metrics can be computed without retraining.
 
 Ranking per dataset uses mean continuous RMSE; the summary table also reports average rank across datasets.
 
@@ -93,6 +100,18 @@ critical difference (Demsar, 2006); paired Wilcoxon signed-rank tests over (data
 proposed models vs. every baseline (Holm-corrected); the effect of TCT on CATT and TCN (RMSE,
 RMSE<=30, TCE, last-window PHM); continuous vs. last-window ranking agreement (Kendall tau); and the
 TCT component ablation.
+
+## Published consistency / filtering baselines
+
+Run in the extended-ablation stage (`--with-tct-ablation`), on the Transformer and TCN backbones,
+with the same trainer and budget as every other model (all loss weights 1.0):
+
+| Model | Method |
+|---|---|
+| `X+MVC` | multi-view consistency (2 perturbed views: Gaussian jitter σ=0.03, ±5% per-feature scaling, 10% time masking; prediction consistency) + temporal-ordering constraint. **Re-implemented from the abstract** of *Multi-View Temporal Structure-Aware Learning for RUL Prediction* (Appl. Sci. 2026, doi:10.3390/app16178865) — full text not accessible to the authors' tooling; details may differ |
+| `X+Mono` | monotonicity constraint: relu(ŷ_later − ŷ_earlier)² for windows of the same unit up to 10 cycles apart |
+| `X+Kalman` | causal 2-state constant-velocity Kalman filter (RUL + degradation rate) on the predictions; process noises chosen on validation |
+| `X+Smooth` | causal exponential smoothing (the TCT smoothing step alone); strength chosen on validation |
 
 ## TCT component ablation
 

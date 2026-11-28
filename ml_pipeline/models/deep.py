@@ -252,13 +252,54 @@ def causal_smooth(pred: np.ndarray, units: np.ndarray, alpha: float, cap: float)
     return np.clip(out, 0.0, cap)
 
 
+def kalman_smooth(pred: np.ndarray, units: np.ndarray, q_level: float, q_rate: float, cap: float) -> np.ndarray:
+    """
+    Causal 2-state constant-velocity Kalman filter along each unit's trajectory
+    (classical prognostics post-processing). State = [RUL, rate]; RUL_t = RUL_{t-1} + rate,
+    rate_t = rate_{t-1} (+ noise). Unlike EWMA it learns the degradation rate online
+    (≈0 on the capped plateau, ≈-1 when RUL decreases). Measurement noise is 1
+    (q_level, q_rate are relative process noises). Uses only past predictions.
+    """
+    out = np.asarray(pred, dtype=float).copy()
+    units = np.asarray(units)
+    if len(out) == 0:
+        return out
+    F = np.array([[1.0, 1.0], [0.0, 1.0]])
+    Q = np.diag([q_level, q_rate])
+    starts = np.flatnonzero(np.r_[True, units[1:] != units[:-1]])
+    ends = np.r_[starts[1:], len(out)]
+    for a, b in zip(starts, ends):
+        x = np.array([out[a], 0.0])
+        P = np.diag([1.0, 1.0])
+        for t in range(a + 1, b):
+            x = F @ x
+            P = F @ P @ F.T + Q
+            S = P[0, 0] + 1.0
+            K = P[:, 0] / S
+            x = x + K * (out[t] - x[0])
+            P = P - np.outer(K, P[0, :])
+            out[t] = x[0]
+    return np.clip(out, 0.0, cap)
+
+
+EWMA_GRID = (0.7, 0.5, 0.35, 0.25, 0.15, 0.1)
+KALMAN_GRID = tuple((ql, qr) for ql in (0.01, 0.1, 1.0) for qr in (1e-4, 1e-3, 1e-2))
+
+
 class DeepRUL:
     """
     Sklearn-like wrapper: fit(X, y, X_val, y_val, units=, val_units=) / predict(X).
 
     consistency  > 0 enables the TCT consistency loss (needs ``units``)
     late_penalty > 0 weights late predictions by (1 + late_penalty)
-    smoothing    = "auto" tunes causal smoothing on validation; None disables it
+    monotonic    > 0 temporal-ordering hinge: penalise relu(pred_later - pred_earlier)^2 for
+                 windows of the same unit (published monotonicity-constraint baseline)
+    multiview    > 0 multi-view consistency: predictions on ``n_views`` perturbed copies of each
+                 window (Gaussian jitter, per-feature amplitude scaling, random time masking)
+                 must match the prediction on the original window
+    smoothing    = "auto"/"ewma": causal exponential smoothing, strength tuned on validation;
+                 "kalman": causal 2-state Kalman filter, noise ratios tuned on validation;
+                 None: no post-processing
     """
 
     uses_units = True
@@ -267,7 +308,14 @@ class DeepRUL:
                  batch_size: int = 256, lr: float = 1e-3, weight_decay: float = 1e-4,
                  patience: int = 8, seed: int = 42, consistency: float = 0.0,
                  max_offset: int = 10, late_penalty: float = 0.0, smoothing: str | None = None,
+                 monotonic: float = 0.0, multiview: float = 0.0, n_views: int = 2,
+                 view_jitter: float = 0.03, view_scale: float = 0.05, view_mask: float = 0.1,
                  device: str | None = None, verbose: bool = False):
+        self.monotonic = monotonic
+        self.multiview = multiview
+        self.n_views = n_views
+        self.view_jitter, self.view_scale, self.view_mask = view_jitter, view_scale, view_mask
+        self.kalman_: tuple | None = None
         if arch not in ARCHS:
             raise ValueError(f"unknown arch {arch!r}; choose from {sorted(ARCHS)}")
         self.arch = arch
@@ -322,7 +370,7 @@ class DeepRUL:
         X_t = self._tensor(X)
         y_t = self._tensor((y - self.y_mean) / self.y_std)
         u_t = None
-        if self.consistency > 0 and units is not None:
+        if (self.consistency > 0 or self.monotonic > 0) and units is not None:
             u_t = self._tensor(np.asarray(units).astype(np.int64), dtype=torch.long)
         has_val = X_val is not None and y_val is not None and len(y_val) > 0
         if has_val:
@@ -350,9 +398,24 @@ class DeepRUL:
                     ok = u_t[j] == u_t[idx]
                     if ok.any():
                         i2, j2 = idx[ok], j[ok]
-                        dp = self.net(X_t[j2]) - pred[ok]
-                        dy = y_t[j2] - y_t[i2]
-                        loss = loss + self.consistency * (dp - dy).pow(2).mean()
+                        pj = self.net(X_t[j2])
+                        if self.consistency > 0:
+                            dp = pj - pred[ok]
+                            dy = y_t[j2] - y_t[i2]
+                            loss = loss + self.consistency * (dp - dy).pow(2).mean()
+                        if self.monotonic > 0:  # later window must not predict more RUL
+                            loss = loss + self.monotonic * torch.relu(pj - pred[ok]).pow(2).mean()
+                if self.multiview > 0:
+                    xb = X_t[idx]
+                    mv = 0.0
+                    for _ in range(self.n_views):
+                        xv = xb + self.view_jitter * torch.randn(xb.shape, generator=gen).to(self.device)
+                        xv = xv * (1.0 + self.view_scale * (2 * torch.rand((xb.shape[0], 1, xb.shape[2]),
+                                                                              generator=gen) - 1).to(self.device))
+                        keep = (torch.rand(xb.shape[:2], generator=gen) >= self.view_mask).to(self.device)
+                        xv = xv * keep.unsqueeze(-1)
+                        mv = mv + (self.net(xv) - pred).pow(2).mean()
+                    loss = loss + self.multiview * mv / self.n_views
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
                 nn.utils.clip_grad_norm_(self.net.parameters(), 1.0)
@@ -377,16 +440,23 @@ class DeepRUL:
         if best_state is not None:
             self.net.load_state_dict(best_state)
 
-        # Tune causal smoothing on validation only
-        self.alpha_ = None
-        if self.smoothing == "auto" and has_val and val_units is not None:
+        # Tune causal post-processing on validation only (kept only if it lowers validation RMSE)
+        self.alpha_, self.kalman_ = None, None
+        if self.smoothing in ("auto", "ewma", "kalman") and has_val and val_units is not None:
             pv = np.maximum(self.predict(X_val), 0.0)
             best_rmse = float(np.sqrt(np.mean((pv - yv) ** 2)))
-            for a in (0.7, 0.5, 0.35, 0.25, 0.15, 0.1):
-                ps = causal_smooth(pv, val_units, a, self.cap)
-                r = float(np.sqrt(np.mean((ps - yv) ** 2)))
-                if r < best_rmse - 1e-9:
-                    best_rmse, self.alpha_ = r, a
+            if self.smoothing == "kalman":
+                for qs in KALMAN_GRID:
+                    ps = kalman_smooth(pv, val_units, qs[0], qs[1], self.cap)
+                    r = float(np.sqrt(np.mean((ps - yv) ** 2)))
+                    if r < best_rmse - 1e-9:
+                        best_rmse, self.kalman_ = r, qs
+            else:
+                for a in EWMA_GRID:
+                    ps = causal_smooth(pv, val_units, a, self.cap)
+                    r = float(np.sqrt(np.mean((ps - yv) ** 2)))
+                    if r < best_rmse - 1e-9:
+                        best_rmse, self.alpha_ = r, a
         return self
 
     def predict(self, X):
@@ -395,10 +465,14 @@ class DeepRUL:
         return self._forward_all(X_t).float().cpu().numpy() * self.y_std + self.y_mean
 
     def postprocess(self, pred, units):
-        """Causal trajectory smoothing (only if tuned on validation)."""
-        if self.alpha_ is None or units is None:
+        """Causal trajectory post-processing (only if tuned on validation)."""
+        if units is None:
             return pred
-        return causal_smooth(pred, units, self.alpha_, self.cap)
+        if self.kalman_ is not None:
+            return kalman_smooth(pred, units, self.kalman_[0], self.kalman_[1], self.cap)
+        if self.alpha_ is not None:
+            return causal_smooth(pred, units, self.alpha_, self.cap)
+        return pred
 
     def n_params(self) -> int:
         return sum(p.numel() for p in self.net.parameters()) if self.net is not None else 0

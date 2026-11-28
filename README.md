@@ -11,7 +11,8 @@ continuous domain**: every model is scored on every sliding window along each te
 - **Proposed** — **CATT** (Condition-Aware TCN-Transformer) architecture and **TCT**
   (Trajectory-Consistent Training) method.
 
-Full specification: **[BENCHMARK.md](BENCHMARK.md)**.
+Full specification: **[BENCHMARK.md](BENCHMARK.md)**. Paper framing, claims and open work:
+**[PAPER_FRAMING.md](PAPER_FRAMING.md)**.
 
 ## Run on Google Colab (T4 GPU)
 
@@ -25,6 +26,11 @@ Full specification: **[BENCHMARK.md](BENCHMARK.md)**.
 With `RUN_EVERYTHING = True` (default) the notebook runs `run_pipeline.py --all`: N-CMAPSS is
 downloaded from NASA automatically (~15 GB, streamed, CRC-checked), then the smoke test, the full
 benchmark on CMAPSS FD001–FD004 + PHM08 + N-CMAPSS DS01/02/03/05/07, and all studies.
+
+**Next run — CRB v2** (the notebook's default, ~5.5 h on a T4): fresh run that saves per-window
+predictions, adds prognostic metrics and the published consistency/filtering baselines (MVC,
+monotonicity constraint, Kalman) — the decisive experiment for the paper. Results go to
+`My Drive/CRB_v2/results`.
 
 ## Results of earlier runs (`results/`)
 

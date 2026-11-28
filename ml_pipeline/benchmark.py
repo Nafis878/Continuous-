@@ -134,6 +134,47 @@ def continuous_metrics(y, p, units) -> dict:
     }
 
 
+ALPHA = 0.2  # Saxena et al. alpha for the prognostic metrics below
+
+
+def prognostic_metrics(y, p, units, cap: float, alpha: float = ALPHA) -> dict:
+    """
+    Prognostics metrics in the spirit of Saxena et al. (alpha = 0.2):
+      ra_mean        mean relative accuracy 1 - |p - y| / y over windows with y > 0
+      alpha_acc      share of windows with |p - y| <= alpha * y (y > 0)
+    For units observed until failure (true RUL reaches 0 in the test trajectory):
+      ph_mean        prognostic horizon: true RUL at the earliest window from which every later
+                     prediction stays within +-alpha * cap of the truth (0 if never); mean over units
+      alpha_lambda   share of units whose prediction at lambda = 0.5 (halfway between first
+                     window and failure) satisfies |p - y| <= alpha * y
+      n_rtf_units    number of run-to-failure units (PH / alpha-lambda undefined if 0, e.g. CMAPSS test)
+    """
+    y, p, units = np.asarray(y, float), np.asarray(p, float), np.asarray(units)
+    pos = y > 0
+    out = {
+        "ra_mean": float(np.mean(1.0 - np.abs(p[pos] - y[pos]) / y[pos])) if pos.any() else float("nan"),
+        "alpha_acc": float(np.mean(np.abs(p[pos] - y[pos]) <= alpha * y[pos])) if pos.any() else float("nan"),
+    }
+    starts = np.flatnonzero(np.r_[True, units[1:] != units[:-1]])
+    ends = np.r_[starts[1:], len(y)]
+    phs, al = [], []
+    for a, b in zip(starts, ends):
+        yy, pp = y[a:b], p[a:b]
+        if yy.min() > 0:  # unit not observed until failure
+            continue
+        inside = np.abs(pp - yy) <= alpha * cap
+        # earliest index from which all remaining predictions are inside the band
+        tail_ok = np.flip(np.cumprod(np.flip(inside).astype(int))).astype(bool)
+        first = np.flatnonzero(tail_ok)
+        phs.append(float(yy[first[0]]) if len(first) else 0.0)
+        mid = len(yy) // 2
+        al.append(bool(yy[mid] > 0 and abs(pp[mid] - yy[mid]) <= alpha * yy[mid]))
+    out["ph_mean"] = float(np.mean(phs)) if phs else float("nan")
+    out["alpha_lambda"] = float(np.mean(al)) if al else float("nan")
+    out["n_rtf_units"] = int(len(phs))
+    return out
+
+
 def last_metrics(y, p, units) -> dict:
     idx = last_index(units)
     y, p = np.asarray(y, float)[idx], np.asarray(p, float)[idx]
@@ -157,7 +198,8 @@ def _predict(model, X, units):
     return p
 
 
-def evaluate(model, b: dict) -> dict:
+def evaluate(model, b: dict, return_predictions: bool = False):
+    """Fit + score one model. With return_predictions=True returns (row, predictions dict)."""
     t0 = time.time()
     if getattr(model, "uses_units", False):
         model.fit(b["X_train"], b["y_train"], b["X_val"], b["y_val"],
@@ -169,6 +211,7 @@ def evaluate(model, b: dict) -> dict:
     pv = _predict(model, b["X_val"], b["u_val"])
     pt = _predict(model, b["X_test"], b["u_test"])
     row = continuous_metrics(b["y_test"], pt, b["u_test"])
+    row.update(prognostic_metrics(b["y_test"], pt, b["u_test"], cap=float(np.max(b["y_train"]))))
     row["val_rmse"] = float(np.sqrt(np.mean((pv - b["y_val"]) ** 2)))
     if b["last_window_eval"]:
         if b["last_from_cont"]:
@@ -182,4 +225,9 @@ def evaluate(model, b: dict) -> dict:
         row["n_params"] = int(model.n_params())
     if getattr(model, "alpha_", None) is not None:
         row["smoothing_alpha"] = float(model.alpha_)
+    if getattr(model, "kalman_", None) is not None:
+        row["kalman_q"] = f"{model.kalman_[0]:g}/{model.kalman_[1]:g}"
+    if return_predictions:
+        return row, {"y": b["y_test"].astype(np.float32), "p": pt.astype(np.float32),
+                     "u": np.asarray(b["u_test"]).astype(np.int64)}
     return row

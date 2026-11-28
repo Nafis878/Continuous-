@@ -55,7 +55,10 @@ DEFAULT_NCMAPSS_DIR = REPO / "N-CMAPSS" / "data_set"
 TCT_ABLATION_MODELS = ["CATT+TCT-noConsistency", "CATT+TCT-noLatePenalty", "CATT+TCT-noSmoothing",
                        "CATT+TCT-lambda0.3", "CATT+TCT-lambda3",
                        # smoothing-only baselines (plain model + causal smoothing, no TCT loss)
-                       "CATT+Smooth", "TCN+Smooth", "LSTM+Smooth", "Transformer+Smooth"]
+                       "CATT+Smooth", "TCN+Smooth", "LSTM+Smooth", "Transformer+Smooth",
+                       # published consistency / filtering baselines
+                       "Transformer+MVC", "Transformer+Mono", "Transformer+Kalman",
+                       "TCN+MVC", "TCN+Mono", "TCN+Kalman"]
 SCANIA_DATA = REPO / "SCANIA-Component-X" / "data"
 SCANIA_LFS = ["train_operational_readouts.csv", "validation_operational_readouts.csv", "test_operational_readouts.csv"]
 
@@ -596,7 +599,7 @@ def parse_args(argv=None):
     ap.add_argument("--with-ncmapss", action="store_true", help="download N-CMAPSS (~15 GB) and include it")
     ap.add_argument("--ncmapss-dir", help=f"where N-CMAPSS .h5 files live / are downloaded (default {DEFAULT_NCMAPSS_DIR})")
     ap.add_argument("--with-tct-ablation", action="store_true",
-                    help="TCT component ablation (CATT+TCT variants) + smoothing-only baselines -> OUT/tct_ablation")
+                    help="extended ablation: TCT variants, smoothing-only and published consistency/filtering baselines -> OUT/tct_ablation")
     ap.add_argument("--study-seeds", type=int, nargs="+", default=[42, 43, 44],
                     help="seeds for the optional studies (default 42 43 44)")
     ap.add_argument("--rerun-studies", action="store_true", help="re-run studies that are already complete")

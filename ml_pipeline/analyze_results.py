@@ -257,6 +257,64 @@ def main():
             best[["dataset", "seed", "lambda", "val_rmse", "rmse", "tce", "rmse_critical", "last_rmse", "last_phm"]] \
                 .to_csv(out / "val_selected_lambda.csv", index=False)
 
+        # 8. Published consistency / filtering methods vs. simple causal smoothing (decisive experiment)
+        present = set(ab.model.unique())
+        pairs8 = []
+        for base in ("Transformer", "TCN"):
+            for meth in ("MVC", "Mono", "Kalman"):
+                m8 = f"{base}+{meth}"
+                if m8 in present:
+                    pairs8.append((m8, base))
+                    if f"{base}+Smooth" in present:
+                        pairs8.append((m8, f"{base}+Smooth"))
+            if f"{base}+TCT" in present and f"{base}+MVC" in present:
+                pairs8.append((f"{base}+TCT", f"{base}+MVC"))
+        if pairs8:
+            rep += ["", "## 8. Published consistency / filtering methods vs. simple causal smoothing", "",
+                    "MVC = multi-view consistency + temporal-ordering constraint (re-implemented from the abstract of "
+                    "Appl. Sci. 2026, doi:10.3390/app16178865); Mono = monotonicity constraint; Kalman = causal "
+                    "2-state Kalman filter; Smooth = causal exponential smoothing. Paired over dataset x seed; "
+                    "negative diff = first model lower (better); p Holm-corrected over all rows x metrics.", "",
+                    "| Comparison | pairs | dRMSE | dRMSE<=30 | dTCE | dLast-PHM |", "|---|---|---|---|---|---|"]
+            recs, flat = [], []
+            for x, y in pairs8:
+                rec = {m: paired(ab, x, y, m) for m in ("rmse", "rmse_critical", "tce", "last_phm")}
+                recs.append((x, y, rec))
+                flat += [r["p"] for r in rec.values() if r]
+            adj = iter(holm(flat))
+            res["published_vs_smoothing"] = {}
+            for x, y, rec in recs:
+                cells = []
+                for m in ("rmse", "rmse_critical", "tce", "last_phm"):
+                    r = rec[m]
+                    if not r:
+                        cells.append("–")
+                        continue
+                    r["p_holm"] = next(adj)
+                    cells.append(f"{r['mean_diff']:+.2f}{' *' if r['p_holm'] < 0.05 else ''}")
+                n = (rec["rmse"] or {}).get("n_pairs", 0)
+                rep.append(f"| {x} vs {y} | {n} | " + " | ".join(cells) + " |")
+                res["published_vs_smoothing"][f"{x} vs {y}"] = rec
+            rep += ["", "`*` = p < 0.05 after Holm correction."]
+
+    # 9. Prognostic (Saxena-style) metrics, mean over datasets where defined
+    pm = [c for c in ("alpha_acc", "ra_mean", "ph_mean", "alpha_lambda") if c in df.columns]
+    if pm:
+        allr = pd.concat([df, load(a.ablation_runs)], ignore_index=True) \
+            if a.ablation_runs and Path(a.ablation_runs).exists() else df
+        allr = allr.drop_duplicates(["dataset", "model", "seed"], keep="first")
+        per_ds = allr.groupby(["model", "dataset"])[pm].mean()
+        tab = per_ds.groupby("model").mean().sort_values(pm[0], ascending=False)
+        tab.to_csv(out / "prognostic_metrics.csv")
+        rep += ["", "## 9. Prognostic metrics (Saxena-style, alpha = 0.2; mean over datasets where defined)", "",
+                "alpha_acc: share of windows within +-20% of true RUL; RA: mean relative accuracy; PH: prognostic "
+                "horizon in cycles (run-to-failure units only: PHM08, N-CMAPSS); alpha-lambda: share of "
+                "run-to-failure units within +-20% at lambda = 0.5. Higher is better for all.", "",
+                "| Model | " + " | ".join(pm) + " |", "|---|" + "---|" * len(pm)]
+        for mdl, r in tab.iterrows():
+            rep.append(f"| {mdl} | " + " | ".join("–" if pd.isna(v) else f"{v:.3f}" for v in r.values) + " |")
+        res["prognostic_metrics"] = tab.reset_index().to_dict(orient="records")
+
     (out / "stats.json").write_text(json.dumps(res, indent=2, default=float))
     (out / "REPORT.md").write_text("\n".join(rep) + "\n", encoding="utf-8")
     print("\n".join(rep))
