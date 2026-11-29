@@ -5,9 +5,14 @@ continuous domain**: every model is scored on every sliding window along each te
 (how it behaves when deployed cycle-by-cycle), with the classic last-window score reported alongside.
 
 - **Protocol + metrics** — fixed splits, step-1 sliding windows, continuous RMSE (primary),
-  critical-zone RMSE (RUL ≤ 30), trajectory consistency error (TCE), PHM score, last-window RMSE.
+  critical-zone RMSE (RUL ≤ 30), trajectory consistency error (TCE) with its skill score against the
+  constant predictor, prognostic (Saxena) metrics, PHM score, last-window RMSE.
 - **Strong baselines** — MeanRUL, Ridge, HistGB, LSTM, BiLSTM-Attn, 1D-CNN, CNN-LSTM, TCN, Transformer,
-  all trained by the same code with the same budget, 3 seeds each.
+  published RUL models **DAST** (IEEE TIM 2022), **STAR** (Sensors 2024) and **TSMixer** (TMLR 2023), and
+  published consistency methods (multi-view MVC with its TGRN backbone, monotonicity, Kalman), all trained
+  by the same code with the same budget, 5 seeds.
+- **N-CMAPSS at native resolution** — a cruise-stage track under the CruiseBench protocol (arXiv 2026),
+  reported next to CruiseBench's published numbers.
 - **Proposed** — **CATT** (Condition-Aware TCN-Transformer) architecture and **TCT**
   (Trajectory-Consistent Training) method.
 
@@ -27,17 +32,18 @@ With `RUN_EVERYTHING = True` (default) the notebook runs `run_pipeline.py --all`
 downloaded from NASA automatically (~15 GB, streamed, CRC-checked), then the smoke test, the full
 benchmark on CMAPSS FD001–FD004 + PHM08 + N-CMAPSS DS01/02/03/05/07, and all studies.
 
-**Next run — CRB v2** (the notebook's default, ~6–6.5 h on a T4): fresh run that saves per-window
-predictions, adds prognostic and stability metrics and the published consistency/filtering baselines
-(the multi-view method of Li et al. 2026 with its own backbone, monotonicity constraint, Kalman) —
-the decisive experiment for the paper. Results go to
-`My Drive/CRB_v2/results`.
+**Next run — CRB v3** (the notebook's default): continues the finished CRB v2 run in
+`My Drive/CRB_v2/results` and adds the published SOTA models (DAST, STAR, TSMixer), the N-CMAPSS
+cruise track (CruiseBench protocol) and the consistency-skill / Pareto analysis for all runs
+(~9–12 h of T4 time; if Colab stops, Run all again and it resumes). Mount the Google account that owns
+`CRB_v2`, or add a shortcut to the shared folder and set `RESUME_FROM` (see the notebook).
 
 ## Results of earlier runs (`results/`)
 
 | Run | Status |
 |---|---|
 | [`results/crb_2026-11-27_T4_full`](results/crb_2026-11-27_T4_full/README.md) | **complete**: benchmark 630 runs (5 seeds), TCT ablation 250 runs, all studies, statistical analysis (Colab T4) |
+| CRB v2 (Google Drive `CRB_v2/results`, not in git) | **complete** 2026-11-29: benchmark 600 runs + extended ablation 900 runs (5 seeds) with per-window predictions; continued by CRB v3 |
 
 To continue from a committed run on any Drive/account, pass `--resume-from results/<run>` (the Colab
 notebook does this by default via `RESUME_FROM`): finished benchmark runs are skipped and only the

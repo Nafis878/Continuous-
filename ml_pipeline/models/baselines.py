@@ -26,11 +26,24 @@ class FlatModel:
     def __init__(self, estimator):
         self.estimator = estimator
 
+    # Lazy (native-resolution cruise) windows are too many/too wide to flatten at once: fit on a fixed
+    # random subset of LAZY_FIT_MAX training windows, predict in chunks.
+    LAZY_FIT_MAX = 20000
+    LAZY_CHUNK = 8192
+
     def fit(self, X, y, X_val=None, y_val=None):
-        self.estimator.fit(flatten_sequences(X), np.asarray(y).ravel())
+        y = np.asarray(y).ravel()
+        if getattr(X, "is_lazy", False) and len(X) > self.LAZY_FIT_MAX:
+            idx = np.sort(np.random.default_rng(0).choice(len(X), self.LAZY_FIT_MAX, replace=False))
+            self.estimator.fit(flatten_sequences(X[idx]), y[idx])
+            return self
+        self.estimator.fit(flatten_sequences(X[np.arange(len(X))] if getattr(X, "is_lazy", False) else X), y)
         return self
 
     def predict(self, X):
+        if getattr(X, "is_lazy", False):
+            return np.concatenate([self.estimator.predict(flatten_sequences(X[np.arange(i, min(i + self.LAZY_CHUNK, len(X)))]))
+                                   for i in range(0, len(X), self.LAZY_CHUNK)])
         return self.estimator.predict(flatten_sequences(X))
 
 

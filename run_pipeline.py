@@ -9,6 +9,9 @@ Stages (in order)
                   streamed and CRC-checked; skipped if the files are already there
   3. smoke      - Continuous RUL Benchmark quick test: every model, 1 epoch (fails fast)
   4. benchmark  - full Continuous RUL Benchmark (CRB): all datasets x models x seeds
+     extended   - --with-tct-ablation: TCT variants, smoothing-only, published consistency baselines
+     cruise     - --with-cruise: N-CMAPSS cruise stage at native resolution (CruiseBench protocol;
+                  needs --with-ncmapss data; the CPM-N-CMAPSS mask is fetched and SHA-256 checked)
   5. studies    - optional extra experiments:
                     --with-studies   condition clustering (FD002/FD004) + N-CMAPSS multi-file
                     --with-scania    SCANIA classification (family comparison + cost tuning)
@@ -16,7 +19,7 @@ Stages (in order)
                   SCANIA data (Git LFS, ~1.7 GB) is pulled automatically when needed.
   6. summary    - status of every stage -> OUT/pipeline_status.json
 
-  --all = --with-ncmapss --with-studies --with-scania --with-ablation (everything)
+  --all = --with-ncmapss --with-tct-ablation --with-cruise --with-studies --with-scania --with-ablation
 
 Everything is written under --out (default: ml_pipeline/results/pipeline):
   OUT/benchmark/   LEADERBOARD.md, runs.csv, leaderboard*.csv   (resumable)
@@ -60,7 +63,14 @@ TCT_ABLATION_MODELS = ["CATT+TCT-noConsistency", "CATT+TCT-noLatePenalty", "CATT
                        "Transformer+MVC", "Transformer+Mono", "Transformer+Kalman",
                        "TCN+MVC", "TCN+Mono", "TCN+Kalman",
                        # the multi-view paper's own backbone: alone, full method, + smoothing
-                       "TGRN", "TGRN+MVC", "TGRN+Smooth"]
+                       "TGRN", "TGRN+MVC", "TGRN+Smooth",
+                       # causal smoothing on the published SOTA architectures (STAR+Smooth is
+                       # available but left out of the default to keep the T4 budget)
+                       "DAST+Smooth", "TSMixer+Smooth"]
+# N-CMAPSS cruise track (keep in sync with run_benchmark.CRUISE_MODELS)
+CRUISE_DATASETS = ["CRUISE-DS01", "CRUISE-DS02", "CRUISE-DS03", "CRUISE-DS05", "CRUISE-DS07"]
+CRUISE_MODELS = ["MeanRUL", "Ridge", "LSTM", "TCN", "Transformer", "TSMixer", "DAST", "STAR",
+                 "CATT", "CATT+TCT", "TCN+TCT", "TCN+Smooth", "Transformer+Smooth", "TSMixer+Smooth"]
 SCANIA_DATA = REPO / "SCANIA-Component-X" / "data"
 SCANIA_LFS = ["train_operational_readouts.csv", "validation_operational_readouts.csv", "test_operational_readouts.csv"]
 
@@ -368,7 +378,37 @@ class Pipeline:
             self.skip("smoke", "--skip-smoke")
             return True
         # benchmark RandomForest is always sklearn (as in the published runs); GPU RF is for studies only
-        return self.run("smoke", self.bench_cmd(self.out / "smoke", quick=True), env={"CRB_RF_BACKEND": "sklearn"})
+        ok = self.run("smoke", self.bench_cmd(self.out / "smoke", quick=True), env={"CRB_RF_BACKEND": "sklearn"})
+        extra = [m for m in TCT_ABLATION_MODELS if m.endswith("+Smooth") and m.split("+")[0] in ("DAST", "STAR", "TSMixer")]
+        if ok and self.args.with_tct_ablation and extra:
+            ok = self.run("smoke_extended", [self.py, str(ML / "run_benchmark.py"), "--out", str(self.out / "smoke_extended"),
+                                             "--quick", "--fresh", "--datasets", "FD001", "--models", *extra])
+        if ok and self.args.with_cruise:
+            ok = self.run("smoke_cruise", [self.py, str(ML / "run_benchmark.py"), "--out", str(self.out / "smoke_cruise"),
+                                           "--quick", "--fresh", "--datasets", self.cruise_datasets()[0],
+                                           "--models", *self.cruise_models()])
+        return ok
+
+    def cruise_datasets(self) -> list[str]:
+        return self.args.cruise_datasets or CRUISE_DATASETS
+
+    def cruise_models(self) -> list[str]:
+        return self.args.cruise_models or CRUISE_MODELS
+
+    def stage_cruise(self) -> bool:
+        banner("5b/8  N-CMAPSS cruise track (CruiseBench protocol, native resolution)")
+        if not self.args.with_cruise:
+            self.skip("cruise", "not requested (--with-cruise / --all)")
+            return True
+        if self.args.quick:
+            self.skip("cruise", "--quick")
+            return True
+        cmd = [self.py, str(ML / "run_benchmark.py"), "--out", str(self.out / "cruise"),
+               "--seeds", *map(str, self.args.cruise_seeds or self.args.seeds),
+               "--datasets", *self.cruise_datasets(), "--models", *self.cruise_models()]
+        if self.args.epochs:
+            cmd += ["--epochs", str(self.args.epochs)]
+        return self.run("cruise", cmd)
 
     def stage_benchmark(self) -> bool:
         banner("4/8  Continuous RUL Benchmark (CRB)")
@@ -513,6 +553,9 @@ class Pipeline:
         abl = self.out / "tct_ablation" / "runs.csv"
         if abl.exists() or (self.args.dry_run and self.args.with_tct_ablation):
             cmd += ["--ablation-runs", str(abl)]
+        cru = self.out / "cruise" / "runs.csv"
+        if cru.exists() or (self.args.dry_run and self.args.with_cruise):
+            cmd += ["--cruise-runs", str(cru)]
         return self.run("analysis", cmd)
 
     # ------------------------------------------------------------------ #
@@ -582,6 +625,7 @@ class Pipeline:
         bench_ok = self.stage_benchmark()
         if bench_ok or self.args.keep_going:
             self.stage_tct_ablation()
+            self.stage_cruise()
             self.stage_studies()
         self.stage_analysis()
         return self.summary(t0)
@@ -602,6 +646,12 @@ def parse_args(argv=None):
     ap.add_argument("--ncmapss-dir", help=f"where N-CMAPSS .h5 files live / are downloaded (default {DEFAULT_NCMAPSS_DIR})")
     ap.add_argument("--with-tct-ablation", action="store_true",
                     help="extended ablation: TCT variants, smoothing-only and published consistency/filtering baselines -> OUT/tct_ablation")
+    ap.add_argument("--with-cruise", action="store_true",
+                    help="N-CMAPSS cruise track at native resolution (CruiseBench protocol) -> OUT/cruise "
+                         "(needs the N-CMAPSS files: add --with-ncmapss)")
+    ap.add_argument("--cruise-seeds", type=int, nargs="+", help="seeds for the cruise track (default: --seeds)")
+    ap.add_argument("--cruise-datasets", nargs="+", help=f"cruise datasets (default {CRUISE_DATASETS})")
+    ap.add_argument("--cruise-models", nargs="+", help="cruise models (default: run_benchmark.CRUISE_MODELS)")
     ap.add_argument("--study-seeds", type=int, nargs="+", default=[42, 43, 44],
                     help="seeds for the optional studies (default 42 43 44)")
     ap.add_argument("--rerun-studies", action="store_true", help="re-run studies that are already complete")
@@ -626,6 +676,7 @@ def parse_args(argv=None):
     a = ap.parse_args(argv)
     if a.all:
         a.with_ncmapss = a.with_studies = a.with_scania = a.with_ablation = a.with_tct_ablation = True
+        a.with_cruise = True
     return a
 
 

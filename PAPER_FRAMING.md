@@ -1,6 +1,8 @@
 # Paper framing (Q1 target) — working document
 
-Status: 2026-11-29. Evidence = `results/crb_2026-11-27_T4_full` (v1) + the planned CRB v2 run.
+Status: 2026-11-29. Evidence = `results/crb_2026-11-27_T4_full` (v1), the finished CRB v2 run (Drive
+`CRB_v2/results`) and the planned CRB v3 continuation (published SOTA models, N-CMAPSS cruise track,
+consistency skill).
 
 ## Working title
 
@@ -23,9 +25,9 @@ consistency/ordering methods aim for. A learned consistency loss mainly matters 
 |---|---|---|---|
 | C1 | An open, fixed protocol for continuous RUL evaluation (step-1 windows, every test window, validation-only selection, 5 seeds, Friedman/Nemenyi + Holm-corrected Wilcoxon), with prognostic metrics (α-accuracy, relative accuracy, prognostic horizon, α-λ) and the TCE metric | `BENCHMARK.md`, `ml_pipeline/`, v1 results | ✅ protocol; prognostic metrics in v2 |
 | C2 | Protocol matters: continuous vs. last-window scoring changes the winner | v1: winner changes on 2/5 CMAPSS/PHM08 sets, Kendall τ 0.52–0.91 | ✅ moderate — report honestly, not as "rankings collapse" |
-| C3 | TCE (consecutive-window consistency) measures something RMSE does not, and — unlike existing stability metrics — is **calibrated**: 0 for perfect predictions | v1: Spearman(RMSE, TCE) −0.43…+0.25. Li et al. [4] define "uncertainty" (dispersion over ±k-shifted views) and "reliability" R (strict ordering); for perfect predictions on a plateau+decline trajectory R = 0.77 and view variance = 4.6, TCE = 0 (unit test). Their uncertainty formula −mean log(Var+ε) also decreases as variance grows, contradicting their "lower is better" | ✅ — position TCE against [4]'s metrics, not as the first stability metric |
+| C3 | TCE (consecutive-window consistency) measures something RMSE does not; it is 0 for perfect predictions (unlike [4]'s metrics), and its **skill score** Skill@h = 1 − TCE_h / TCE_h(constant) cannot be won by a constant predictor | v1: Spearman(RMSE, TCE) −0.43…+0.25. Perfect predictions: TCE = 0, while [4]'s R = 0.77 and view variance = 4.6 (unit test); their uncertainty formula −mean log(Var+ε) decreases as variance grows. **v2 caveat:** MeanRUL has the lowest raw TCE (0.74) and view variance 0, so raw TCE must never be read alone → v3 reports Skill@1/10/30 (MeanRUL = 0 exactly) and the RMSE–TCE Pareto front | ⏳ skill numbers in v3 (back-filled from v2 predictions) |
 | C4 | Consistency–accuracy trade-off: causal smoothing cuts TCE on every architecture but costs accuracy near failure | v1 §6: TCE −0.42…−2.61* on 4 archs; RMSE +0.25…+0.51, RMSE≤30 +0.62* (CATT, Transformer) | ✅ |
-| C5 | **Simple smoothing rivals learned temporal-consistency methods** | v1: TCT vs smoothing-only: no TCE difference. v2 adds the full MVC method of [4] on its own backbone (TGRN+MVC) and on Transformer/TCN, a monotonicity constraint, and a Kalman filter; [4] compares against no smoothing/filtering baseline | ⏳ decisive experiment = v2 §8, §10 |
+| C5 | **Simple smoothing gives more consistency than learned temporal-consistency methods; learned losses give more accuracy near failure** | v2 §8 (Holm): smoothing beats MVC on TCE on every backbone (Transformer +0.99*, TCN +2.63*, TGRN +3.02*); MVC barely changes TCE vs. its own plain backbone (−0.03/−0.08/−0.17, n.s.), even on the paper's TGRN; but MVC and Mono beat Transformer+Smooth on RMSE≤30 (−1.12*, −1.63*) | ✅ v2; v3 adds smoothing on DAST/TSMixer and the cruise track |
 | C6 | A learned consistency loss (TCT) mainly improves near-failure accuracy / late predictions | v1: CATT+TCT vs CATT+Smooth RMSE≤30 −0.61* (uncorrected); ablation: no-consistency → last-window PHM +442* | ⚠️ modest; needs v2 + Holm |
 | C7 | Condition-aware preprocessing matters on multi-regime data | v1 study: clustering FD004 LSTM 17.25→14.91 (best on FD004) | ✅ known technique — supporting evidence only |
 
@@ -48,19 +50,19 @@ ordering losses exist [4][5][6]; smoothing explains its TCE gain).
 
 ## Experiments still needed for Q1
 
-1. **CRB v2 run (Colab T4, ~6–6.5 h)** — fresh run with predictions saved, prognostic and stability
-   metrics for all models; extended ablation incl. MVC [4] (faithful, from the full text), its TGRN
-   backbone, Mono, Kalman. Decides C5/C6.
+1. ~~CRB v2 run~~ done (2026-11-29): 600 benchmark + 900 extended runs, predictions saved; decides C5.
 2. ~~Full-text check of [4]~~ done (2026-11-29): MVC implemented from the paper; note its m
    inconsistency (Sec. 3.5: 0.1, Table 10: 0.5 — we use 0.5) and that its reported baselines mix
    copied and re-run numbers (their Sec. 4.3), evaluated on C-MAPSS only, without smoothing baselines.
-3. **N-CMAPSS at native resolution** — current N-CMAPSS uses one row per flight cycle (3–6 test units,
-   145–324 windows): too small for conclusions. Options (decision needed, see below).
-4. **Published SOTA models** under the same protocol (e.g. 1–2 recent Transformer/TCN RUL papers) —
-   reviewers will expect it for a benchmark paper.
+3. **N-CMAPSS at native resolution** — implemented as option A (CruiseBench protocol, cruise track,
+   `--with-cruise`); results in v3. CRB selects on validation, CruiseBench on test → our numbers are
+   conservative; their published TSMixer/TCN/GRU/LSTM numbers are printed alongside.
+4. **Published SOTA models** — implemented: DAST (IEEE TIM 2022, from paper + official code), STAR
+   (Sensors 2024, from the paper; FD002 setting), TSMixer (TMLR 2023, CruiseBench's best); results in v3.
+   Unreported details are listed in `models/deep.py` docstrings (threat to validity).
 5. Report all multiple comparisons with Holm correction; pre-register the comparison list.
 
-### N-CMAPSS decision (needs the authors)
+### N-CMAPSS decision (resolved: option A implemented)
 
 Full-resolution windows (1 Hz, ~5 M rows per file) cannot be trained step-1 on a T4 in reasonable
 time (≈50× current compute). Options:

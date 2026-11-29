@@ -13,6 +13,8 @@ Examples
   python ml_pipeline/run_benchmark.py                              # full benchmark, 3 seeds
   python ml_pipeline/run_benchmark.py --models CATT+TCT TCN --datasets FD001 FD004
   python ml_pipeline/run_benchmark.py --out results/crb             # custom output dir (resumable)
+  python ml_pipeline/run_benchmark.py --datasets CRUISE-DS01 CRUISE-DS02 --models TSMixer DAST \
+      --out results/cruise                                         # N-CMAPSS cruise track (CruiseBench)
 """
 
 from __future__ import annotations
@@ -38,7 +40,7 @@ for _stream in (sys.stdout, sys.stderr):  # never crash on console encoding (e.g
 
 import torch  # noqa: E402
 
-from benchmark import DATASETS, build_bundle, evaluate  # noqa: E402
+from benchmark import ALL_DATASETS, CRUISE_DATASETS, DATASETS, build_bundle, evaluate  # noqa: E402
 from models import ConstantModel, make_gradient_boosting, make_linear, make_random_forest  # noqa: E402
 from models.deep import DeepRUL  # noqa: E402
 
@@ -52,7 +54,17 @@ TCT = dict(consistency=1.0, max_offset=10, late_penalty=0.5, smoothing="auto")
 BASELINES = ["MeanRUL", "Ridge", "HistGB", "LSTM", "BiLSTM-Attn", "CNN1D", "CNN-LSTM", "TCN", "Transformer"]
 PROPOSED = ["CATT", "CATT+TCT"]          # architecture alone, architecture + method
 METHOD_ABLATION = ["TCN+TCT"]           # TCT applied to a strong baseline
-DEFAULT_MODELS = BASELINES + PROPOSED + METHOD_ABLATION
+# Published RUL architectures, re-implemented and trained with the shared CRB trainer/budget:
+#   DAST    Zhang, Song & Li, IEEE Trans. Instrum. Meas. 71 (2022) - dual-aspect self-attention
+#   STAR    Fan, Li & Chang, Sensors 24(3):824 (2024) - two-stage attention hierarchical Transformer
+#   TSMixer Chen et al., TMLR (2023); best model of CruiseBench (Cheng & Miao, 2026)
+PUBLISHED_SOTA = ["DAST", "STAR", "TSMixer"]
+DEFAULT_MODELS = BASELINES + PUBLISHED_SOTA + PROPOSED + METHOD_ABLATION
+# N-CMAPSS cruise track (CruiseBench protocol, 256-sample native-resolution windows). Tree models are
+# left out (4608 flattened inputs); Ridge is fitted on a fixed 20k-window subset.
+CRUISE_MODELS = ["MeanRUL", "Ridge", "LSTM", "TCN", "Transformer", "TSMixer", "DAST", "STAR",
+                 "CATT", "CATT+TCT", "TCN+TCT", "TCN+Smooth", "Transformer+Smooth", "TSMixer+Smooth"]
+CRUISE_TRAIN_PER_EPOCH = 32768  # windows visited per epoch on the cruise track (random subset each epoch)
 OPTIONAL_MODELS = ["RandomForest"]      # slow on Colab's 2 CPU cores
 # TCT component ablation (run into a separate output folder, compared against CATT / CATT+TCT):
 # each variant changes exactly one thing relative to CATT+TCT.
@@ -89,11 +101,18 @@ SMOOTH_ONLY = {
     "TCN+Smooth": ("tcn", False, {}),
     "LSTM+Smooth": ("lstm", False, {"hidden": 64, "layers": 2}),
     "Transformer+Smooth": ("transformer", False, {}),
+    # smoothing on the published SOTA architectures
+    "DAST+Smooth": ("dast", False, {}),
+    "STAR+Smooth": ("star", False, {}),
+    "TSMixer+Smooth": ("tsmixer", False, {}),
 }
 
 
 def make_model(name: str, seed: int, bundle: dict, epochs: int, patience: int):
     deep = dict(epochs=epochs, patience=patience, seed=seed)
+    if getattr(bundle["X_train"], "is_lazy", False):
+        deep["max_train_per_epoch"] = CRUISE_TRAIN_PER_EPOCH
+        deep["amp"] = True  # float16 autocast on CUDA for the 256-step cruise windows (whole track)
     cond = {"cond_idx": bundle["cond_idx"]}
     registry = {
         "MeanRUL": lambda: ConstantModel("regression"),
@@ -109,6 +128,9 @@ def make_model(name: str, seed: int, bundle: dict, epochs: int, patience: int):
         "CATT": lambda: DeepRUL("catt", cond, **deep),
         "CATT+TCT": lambda: DeepRUL("catt", cond, **deep, **TCT),
         "TCN+TCT": lambda: DeepRUL("tcn", {}, **deep, **TCT),
+        "DAST": lambda: DeepRUL("dast", {}, **deep),
+        "STAR": lambda: DeepRUL("star", {}, **deep),
+        "TSMixer": lambda: DeepRUL("tsmixer", {}, **deep),
     }
     for abl_name, abl_cfg in TCT_ABLATION.items():
         registry[abl_name] = (lambda cfg=abl_cfg: DeepRUL("catt", cond, **deep, **cfg))
@@ -126,8 +148,8 @@ def make_model(name: str, seed: int, bundle: dict, epochs: int, patience: int):
 # Leaderboards
 # --------------------------------------------------------------------------- #
 
-METRICS = ["rmse", "mae", "r2", "rmse_critical", "tce", "phm_per_window", "last_rmse", "last_phm", "val_rmse",
-           "alpha_acc", "ra_mean", "ph_mean", "alpha_lambda"]
+METRICS = ["rmse", "mae", "r2", "rmse_critical", "tce", "tce_skill_h1", "tce_skill_h10", "phm_per_window",
+           "last_rmse", "last_phm", "val_rmse", "alpha_acc", "ra_mean", "ph_mean", "alpha_lambda"]
 
 
 def _fmt(m, s, nd=2):
@@ -160,7 +182,9 @@ def build_leaderboards(runs: pd.DataFrame, out: Path, quick: bool):
     lines += [
         "Primary metric: **continuous RMSE** over every test window (mean ± std over seeds). "
         "RMSE≤30: RMSE where true RUL ≤ 30. TCE: trajectory consistency error "
-        "(mean |Δpred − Δtrue| between consecutive windows). Last: classic last-window RMSE / PHM score.",
+        "(mean |Δpred − Δtrue| between consecutive windows). Skill@h: 1 − TCE_h / TCE_h(constant predictor) "
+        "over cycle pairs h apart (0 = no better than never changing the prediction). "
+        "Last: classic last-window RMSE / PHM score.",
         "",
         "## Average rank across datasets", "",
         "| Model | Avg rank | Datasets | Mean RMSE |", "|---|---|---|---|",
@@ -169,14 +193,16 @@ def build_leaderboards(runs: pd.DataFrame, out: Path, quick: bool):
         lines.append(f"| {r['model']} | {r['avg_rank']:.2f} | {int(r['datasets'])} | {r['mean_rmse']:.2f} |")
     for ds, g in agg.groupby("dataset", sort=True):
         lines += ["", f"## {ds}", "",
-                  "| # | Model | RMSE | MAE | R² | RMSE≤30 | TCE | Last RMSE | Last PHM | Seeds |",
-                  "|---|---|---|---|---|---|---|---|---|---|"]
+                  "| # | Model | RMSE | MAE | R² | RMSE≤30 | TCE | Skill@1 | Skill@10 | Last RMSE | Last PHM | Seeds |",
+                  "|---|---|---|---|---|---|---|---|---|---|---|---|"]
         for _, r in g.iterrows():
             lines.append(
                 f"| {int(r['rank'])} | {r['model']} | {_fmt(r['rmse_mean'], r['rmse_std'])} | "
                 f"{_fmt(r['mae_mean'], r['mae_std'])} | {_fmt(r['r2_mean'], r['r2_std'], 3)} | "
                 f"{_fmt(r.get('rmse_critical_mean'), r.get('rmse_critical_std'))} | "
                 f"{_fmt(r.get('tce_mean'), r.get('tce_std'))} | "
+                f"{_fmt(r.get('tce_skill_h1_mean', np.nan), r.get('tce_skill_h1_std', np.nan))} | "
+                f"{_fmt(r.get('tce_skill_h10_mean', np.nan), r.get('tce_skill_h10_std', np.nan))} | "
                 f"{_fmt(r.get('last_rmse_mean', np.nan), r.get('last_rmse_std', np.nan))} | "
                 f"{_fmt(r.get('last_phm_mean', np.nan), r.get('last_phm_std', np.nan), 0)} | {int(r['n_seeds'])} |"
             )
@@ -190,7 +216,8 @@ def build_leaderboards(runs: pd.DataFrame, out: Path, quick: bool):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--datasets", nargs="+", default=list(DATASETS), help=f"subset of {list(DATASETS)}")
+    ap.add_argument("--datasets", nargs="+", default=list(DATASETS),
+                    help=f"subset of {list(DATASETS)}; cruise track: {list(CRUISE_DATASETS)}")
     ap.add_argument("--models", nargs="+", default=DEFAULT_MODELS,
                     help=f"default: {DEFAULT_MODELS}; optional: {OPTIONAL_MODELS}")
     ap.add_argument("--seeds", type=int, nargs="+", default=SEEDS)
@@ -207,9 +234,9 @@ def main():
         args.epochs, args.patience = 1, 1
         if args.seeds == SEEDS:
             args.seeds = [42]
-    unknown = [d for d in args.datasets if d not in DATASETS]
+    unknown = [d for d in args.datasets if d not in ALL_DATASETS]
     if unknown:
-        raise SystemExit(f"Unknown dataset(s) {unknown}. Available: {list(DATASETS)}")
+        raise SystemExit(f"Unknown dataset(s) {unknown}. Available: {list(ALL_DATASETS)}")
 
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
@@ -240,8 +267,13 @@ def main():
             print(f"\n=== {ds}: all runs already done ===")
             continue
         try:
-            bundle = build_bundle(DATASETS[ds](), quick=args.quick)
+            bundle = build_bundle(ALL_DATASETS[ds](), quick=args.quick)
         except (FileNotFoundError, OSError) as exc:
+            if ds in CRUISE_DATASETS:
+                # the cruise track was requested explicitly: a missing file / mask is an error
+                print(f"\n=== {ds}: FAILED to load ({exc}) ===")
+                rows.append({"dataset": ds, "model": "-", "seed": -1, "status": f"error: {exc}"})
+                continue
             print(f"\n=== {ds}: SKIPPED ({exc}) ===")
             continue
         print(f"\n=== {ds} ({bundle['name']}) | features={bundle['feature_set']}({len(bundle['features'])}) "

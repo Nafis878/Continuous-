@@ -14,10 +14,15 @@ Outputs: <out>/REPORT.md, stats.json, cd_diagram.png, tct_ablation.csv
 4. Protocol sensitivity: Kendall tau between continuous and last-window
    rankings per dataset, and whether the winner changes.
 5. TCT component ablation: each variant vs CATT+TCT (paired), if provided.
+6-10. Smoothing-only baselines, validation-selected lambda, published consistency methods vs.
+   smoothing, prognostic metrics, stability metrics of the multi-view paper.
+11. Consistency skill vs. the constant predictor (Skill@h) and the RMSE-TCE Pareto front; skill
+   columns missing from older runs are back-filled from the saved predictions.
+12. N-CMAPSS cruise track (CruiseBench protocol), if --cruise-runs is given.
 
 Usage:
   python ml_pipeline/analyze_results.py --runs results/crb_2026-11-27_T4_full/benchmark/runs.csv \
-      [--ablation-runs OUT/tct_ablation/runs.csv] --out OUT/analysis
+      [--ablation-runs OUT/tct_ablation/runs.csv] [--cruise-runs OUT/cruise/runs.csv] --out OUT/analysis
 """
 
 from __future__ import annotations
@@ -26,13 +31,29 @@ import argparse
 import json
 from pathlib import Path
 
+import sys
+
 import numpy as np
 import pandas as pd
 from scipy import stats
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from benchmark import SKILL_HORIZONS, trajectory_skill  # noqa: E402
+
 PROPOSED = ["CATT+TCT", "CATT", "TCN+TCT"]
 TCT_PAIRS = [("CATT+TCT", "CATT"), ("TCN+TCT", "TCN")]
 METRICS = {"rmse": "Continuous RMSE", "rmse_critical": "RMSE (RUL<=30)", "tce": "TCE", "last_phm": "Last-window PHM"}
+# CruiseBench (Cheng & Miao 2026) Table 6.1, eta = 5 %, RMSE mean +- SD over 5 runs (best test epoch)
+CRUISEBENCH_ETA5 = {
+    "TSMixer": {"CRUISE-DS01": "2.25 ± 0.38", "CRUISE-DS02": "2.41 ± 0.03", "CRUISE-DS03": "2.14 ± 0.03",
+                "CRUISE-DS05": "2.60 ± 0.31", "CRUISE-DS07": "4.30 ± 0.25"},
+    "TCN": {"CRUISE-DS01": "2.63 ± 0.25", "CRUISE-DS02": "2.52 ± 0.26", "CRUISE-DS03": "2.50 ± 0.07",
+            "CRUISE-DS05": "3.03 ± 0.12", "CRUISE-DS07": "4.31 ± 0.27"},
+    "GRU": {"CRUISE-DS01": "6.69 ± 1.81", "CRUISE-DS02": "2.02 ± 0.15", "CRUISE-DS03": "2.33 ± 0.11",
+            "CRUISE-DS05": "4.44 ± 4.38", "CRUISE-DS07": "8.63 ± 1.53"},
+    "LSTM": {"CRUISE-DS01": "10.30 ± 1.47", "CRUISE-DS02": "6.17 ± 3.45", "CRUISE-DS03": "7.46 ± 4.47",
+             "CRUISE-DS05": "11.85 ± 0.94", "CRUISE-DS07": "12.17 ± 0.20"},
+}
 
 
 def load(path) -> pd.DataFrame:
@@ -67,6 +88,53 @@ def paired(df: pd.DataFrame, a: str, b: str, metric: str):
         p = float("nan")
     return {"n_pairs": int(len(d)), "mean_diff": float(d.mean()), "median_diff": float(d.median()),
             "a_better": int((d < 0).sum()), "b_better": int((d > 0).sum()), "p": p}
+
+
+def backfill_skill(df: pd.DataFrame, run_dirs: list[Path]) -> pd.DataFrame:
+    """Fill Skill@h columns missing in older runs from OUT/predictions/<dataset>/<model>__s<seed>.npz."""
+    cols = [f"{k}{h}" for h in SKILL_HORIZONS for k in ("tce_h", "tce_skill_h")] + \
+        [f"tce_h{h}_ref" for h in SKILL_HORIZONS]
+    df = df.copy()
+    for c in cols:
+        if c not in df.columns:
+            df[c] = np.nan
+    need = df[[f"tce_h{h}" for h in SKILL_HORIZONS]].isna().any(axis=1)
+    filled = 0
+    for i in df.index[need]:
+        r = df.loc[i]
+        for d in run_dirs:
+            f = Path(d) / "predictions" / str(r["dataset"]) / f"{r['model']}__s{int(r['seed'])}.npz"
+            if f.exists():
+                z = np.load(f)
+                for k, v in trajectory_skill(z["y"], z["p"], z["u"], z["t"] if "t" in z.files else None).items():
+                    df.loc[i, k] = v
+                filled += 1
+                break
+    if filled:
+        print(f"[skill] back-filled consistency skill for {filled} run(s) from saved predictions")
+    return df
+
+
+def pareto_plot(tab: pd.DataFrame, skill_col: str, path: Path):
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig, ax = plt.subplots(figsize=(8, 6))
+    for mdl, r in tab.iterrows():
+        if pd.isna(r[skill_col]):
+            continue
+        color = "#c0392b" if mdl in PROPOSED else ("#2471a3" if "Smooth" in mdl or "Kalman" in mdl else "#2c3e50")
+        ax.plot(r[skill_col], r["rmse_rel"], "o", color=color)
+        ax.annotate(mdl, (r[skill_col], r["rmse_rel"]), fontsize=7, xytext=(3, 2), textcoords="offset points")
+    ax.axvline(0, color="#7f8c8d", lw=1, ls="--")
+    ax.set_xlabel(f"mean {skill_col} (higher = more consistent; 0 = constant predictor)")
+    ax.set_ylabel("mean RMSE / best RMSE on the dataset (lower = more accurate)")
+    ax.set_title("Accuracy vs. trajectory consistency")
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
 
 
 def friedman(df: pd.DataFrame):
@@ -116,6 +184,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--runs", required=True, help="benchmark runs.csv")
     ap.add_argument("--ablation-runs", help="TCT ablation runs.csv (optional)")
+    ap.add_argument("--cruise-runs", help="N-CMAPSS cruise-track runs.csv (optional)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     out = Path(a.out)
@@ -333,6 +402,114 @@ def main():
         for mdl, r in tab.iterrows():
             rep.append(f"| {mdl} | " + " | ".join("–" if pd.isna(v) else f"{v:.3f}" for v in r.values) + " |")
         res["stability_metrics"] = tab.reset_index().to_dict(orient="records")
+
+    # 11. TCE skill (vs. the constant predictor) and the RMSE-TCE Pareto front
+    has_abl = bool(a.ablation_runs) and Path(a.ablation_runs).exists()
+    pool = pd.concat([df, load(a.ablation_runs)], ignore_index=True) if has_abl else df.copy()
+    pool = pool.drop_duplicates(["dataset", "model", "seed"], keep="first")
+    pool = backfill_skill(pool, [Path(a.runs).parent] + ([Path(a.ablation_runs).parent] if has_abl else []))
+    sk = [c for c in ("tce_skill_h1", "tce_skill_h10", "tce_skill_h30") if c in pool.columns]
+    if sk and pool[sk].notna().any().any():
+        means = pool.groupby(["dataset", "model"])[["rmse", "tce", *sk]].mean().reset_index()
+        means["pareto"] = False
+        for ds, g in means.groupby("dataset"):
+            for i, r in g.iterrows():
+                dom = ((g.rmse <= r.rmse) & (g.tce <= r.tce) & ((g.rmse < r.rmse) | (g.tce < r.tce))).any()
+                means.loc[i, "pareto"] = not dom
+        means["rmse_rel"] = means.rmse / means.groupby("dataset").rmse.transform("min")
+        tab = means.groupby("model").agg(rmse_rel=("rmse_rel", "mean"), tce=("tce", "mean"),
+                                         **{c: (c, "mean") for c in sk},
+                                         pareto_datasets=("pareto", "sum"), datasets=("dataset", "nunique"))
+        tab = tab.sort_values(sk[min(1, len(sk) - 1)], ascending=False)
+        tab.to_csv(out / "tce_skill.csv")
+        means.to_csv(out / "tce_skill_per_dataset.csv", index=False)
+        rep += ["", "## 11. Consistency skill and the accuracy-consistency Pareto front", "",
+                "TCE alone rewards a constant predictor (MeanRUL has the lowest TCE: its predicted change is 0 and "
+                "the true change is at most 1 cycle). Skill@h = 1 - TCE_h / TCE_h(constant), over pairs of cycles h "
+                "apart in the same unit (predictions averaged per cycle): 1 = predicted changes match the true "
+                "ones, 0 = no better than a constant (MeanRUL is exactly 0), < 0 = jitter exceeds the true change. "
+                "TCE_1 equals the window TCE on cycle-level data. rmse_rel = RMSE / best RMSE on the dataset (mean). "
+                "pareto_datasets = datasets where the model is on the (RMSE, TCE) Pareto front of seed means.", "",
+                "| Model | rmse_rel | TCE | " + " | ".join(sk) + " | Pareto (datasets) |",
+                "|---|---|---|" + "---|" * len(sk) + "---|"]
+        for mdl, r in tab.iterrows():
+            rep.append(f"| {mdl} | {r.rmse_rel:.3f} | {r.tce:.3f} | "
+                       + " | ".join("–" if pd.isna(r[c]) else f"{r[c]:+.3f}" for c in sk)
+                       + f" | {int(r.pareto_datasets)}/{int(r.datasets)} |")
+        res["tce_skill"] = tab.reset_index().to_dict(orient="records")
+        pareto_plot(tab, sk[min(1, len(sk) - 1)], out / "pareto_skill.png")
+        rep += ["", f"`pareto_skill.png`: mean relative RMSE vs. mean {sk[min(1, len(sk) - 1)]} per model."]
+
+    # 12. N-CMAPSS cruise track (CruiseBench protocol)
+    if a.cruise_runs and Path(a.cruise_runs).exists():
+        cr = load(a.cruise_runs)
+        cr = cr[cr.model != "-"]
+        cr = backfill_skill(cr, [Path(a.cruise_runs).parent])
+        if not cr.empty:
+            rep += ["", "## 12. N-CMAPSS cruise stage at native resolution (CruiseBench-eta5-W256-S10 protocol)", "",
+                    "Cruise-stage rows from the released CPM-N-CMAPSS mask, W + X_s (18 channels), 256-sample "
+                    "windows at stride 10 (never crossing a flight), RUL capped at the eta = 5 % cap, every test "
+                    "window scored. Unlike CruiseBench, which reports the best *test* RMSE over epochs and has no "
+                    "validation split, CRB holds out 20 % of the dev units for early stopping and post-processing "
+                    "selection, so CRB numbers are conservative. CruiseBench columns: their Table 6.1 (eta = 5 %, "
+                    "mean +- SD over 5 runs).", ""]
+            cbm = cr.groupby(["dataset", "model"]).rmse.agg(["mean", "std"]).reset_index()
+            models_c = cr.groupby("model").rmse.mean().sort_values().index.tolist()
+            dsets = sorted(cr.dataset.unique())
+            rep += ["| Model | " + " | ".join(dsets) + " |", "|---|" + "---|" * len(dsets)]
+            for mdl in models_c:
+                cells = []
+                for ds in dsets:
+                    r = cbm[(cbm.dataset == ds) & (cbm.model == mdl)]
+                    cells.append("–" if r.empty else f"{r['mean'].iloc[0]:.2f} ± {0 if pd.isna(r['std'].iloc[0]) else r['std'].iloc[0]:.2f}")
+                rep.append(f"| {mdl} | " + " | ".join(cells) + " |")
+            for name, vals in CRUISEBENCH_ETA5.items():
+                rep.append(f"| *CruiseBench {name}* | " + " | ".join(vals.get(ds, "–") for ds in dsets) + " |")
+            if cr.dataset.nunique() >= 3 and cr.model.nunique() >= 3:
+                try:
+                    frc = friedman(cr)
+                    res["cruise_friedman"] = frc
+                    cd_diagram(frc, out / "cd_diagram_cruise.png")
+                    rep += ["", f"Friedman chi2 = {frc['chi2']:.2f}, p = {frc['p']:.3g} over {frc['n_datasets']} "
+                            f"cruise datasets, {frc['k_models']} models; Nemenyi CD = {frc['cd_0.05']:.2f} "
+                            "(`cd_diagram_cruise.png`). Average ranks: "
+                            + ", ".join(f"{m} {r:.2f}" for m, r in frc["avg_rank"].items()) + "."]
+                except ValueError as exc:
+                    rep += ["", f"(Friedman test not computed: {exc})"]
+            pairs_c = [(m, m.replace("+Smooth", "")) for m in sorted(cr.model.unique()) if m.endswith("+Smooth")]
+            pairs_c += [(f"{b}+TCT", b) for b in ("CATT", "TCN") if f"{b}+TCT" in set(cr.model)]
+            pairs_c += [("TCN+TCT", "TCN+Smooth")] if {"TCN+TCT", "TCN+Smooth"} <= set(cr.model) else []
+            if pairs_c:
+                rep += ["", "Smoothing / TCT effects on the cruise track (paired over dataset x seed, Holm over all "
+                        "rows x metrics; negative = first lower):", "",
+                        "| Comparison | pairs | dRMSE | dRMSE<=30 | dTCE | dSkill@10 |", "|---|---|---|---|---|---|"]
+                mets = ["rmse", "rmse_critical", "tce", "tce_skill_h10"]
+                recs, flat = [], []
+                for x, y in pairs_c:
+                    rec = {m: paired(cr, x, y, m) if m in cr.columns else None for m in mets}
+                    recs.append((x, y, rec))
+                    flat += [r["p"] for r in rec.values() if r]
+                adj = iter(holm(flat)) if flat else iter(())
+                res["cruise_effects"] = {}
+                for x, y, rec in recs:
+                    cells = []
+                    for m in mets:
+                        r = rec[m]
+                        if not r:
+                            cells.append("–")
+                            continue
+                        r["p_holm"] = next(adj)
+                        cells.append(f"{r['mean_diff']:+.2f}{' *' if r['p_holm'] < 0.05 else ''}")
+                    rep.append(f"| {x} vs {y} | {(rec['rmse'] or {}).get('n_pairs', 0)} | " + " | ".join(cells) + " |")
+                    res["cruise_effects"][f"{x} vs {y}"] = rec
+            sk_c = [c for c in ("tce", "tce_skill_h1", "tce_skill_h10", "tce_skill_h30") if c in cr.columns]
+            st = cr.groupby(["model", "dataset"])[["rmse", *sk_c]].mean().groupby("model").mean().sort_values("rmse")
+            st.to_csv(out / "cruise_summary.csv")
+            rep += ["", "Mean over cruise datasets:", "", "| Model | RMSE | " + " | ".join(sk_c) + " |",
+                    "|---|---|" + "---|" * len(sk_c)]
+            for mdl, r in st.iterrows():
+                rep.append(f"| {mdl} | {r.rmse:.2f} | " + " | ".join(
+                    "–" if pd.isna(r[c]) else (f"{r[c]:.3f}" if c == "tce" else f"{r[c]:+.3f}") for c in sk_c) + " |")
 
     (out / "stats.json").write_text(json.dumps(res, indent=2, default=float))
     (out / "REPORT.md").write_text("\n".join(rep) + "\n", encoding="utf-8")

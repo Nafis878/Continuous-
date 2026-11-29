@@ -20,6 +20,8 @@ Protocol summary
                   PHM08 test units are cut at random pre-failure cycles first;
                   not defined for N-CMAPSS, whose last window is always RUL 0)
 * Seeds: model seeds vary; data splits never do.
+* N-CMAPSS cruise track (CRUISE_DATASETS): native-resolution cruise-stage windows under the
+  CruiseBench protocol (datasets/cruise.py), scored on every test window.
 """
 
 from __future__ import annotations
@@ -31,6 +33,7 @@ from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 from sklearn.preprocessing import StandardScaler
 
 from datasets.ablation_data import load_raw_cmapss, load_raw_n_cmapss, load_raw_phm08
+from datasets.cruise import load_cruise_bundle
 from datasets.sequence_utils import build_windows_from_units
 from metrics import phm_score
 
@@ -50,6 +53,14 @@ DATASETS = {
     "NCMAPSS-DS05": lambda: load_raw_n_cmapss("N-CMAPSS_DS05.h5"),
     "NCMAPSS-DS07": lambda: load_raw_n_cmapss("N-CMAPSS_DS07.h5"),
 }
+# N-CMAPSS cruise stage at native resolution (CruiseBench-eta5-W256-S10 protocol). Loaders return a
+# finished bundle (lazy windows); run them with --datasets CRUISE-DS01 ... (separate output folder).
+CRUISE_DATASETS = {
+    f"CRUISE-{tag}": (lambda f=f: {"prebuilt": f})
+    for tag, f in (("DS01", "N-CMAPSS_DS01-005.h5"), ("DS02", "N-CMAPSS_DS02-006.h5"),
+                   ("DS03", "N-CMAPSS_DS03-012.h5"), ("DS05", "N-CMAPSS_DS05.h5"), ("DS07", "N-CMAPSS_DS07.h5"))
+}
+ALL_DATASETS = {**DATASETS, **CRUISE_DATASETS}
 
 
 def _windows(df, feats, seq_len):
@@ -62,7 +73,18 @@ def _head(arrs, n):
     return tuple(a[:n] for a in arrs)
 
 
+def cycle_index(units: np.ndarray) -> np.ndarray:
+    """Position of each window within its unit (windows are one cycle apart for step-1 cycle data)."""
+    units = np.asarray(units)
+    if len(units) == 0:
+        return np.zeros(0, dtype=np.int64)
+    starts = np.flatnonzero(np.r_[True, units[1:] != units[:-1]])
+    return np.arange(len(units)) - np.repeat(starts, np.diff(np.r_[starts, len(units)]))
+
+
 def build_bundle(pack: dict, quick: bool = False) -> dict:
+    if "prebuilt" in pack:
+        return load_cruise_bundle(pack["prebuilt"], quick=quick)
     name = pack["name"]
     feat_key = "all" if name in HARD and "all" in pack["feature_presets"] else pack["default_features"]
     feats = list(pack["feature_presets"][feat_key])
@@ -98,6 +120,8 @@ def build_bundle(pack: dict, quick: bool = False) -> dict:
         "last_from_cont": last_eval and not has_cont_df,  # last windows = end of continuous trajectories
         "note": pack.get("note"),
     }
+    for part in ("train", "val", "test"):
+        b[f"t_{part}"] = cycle_index(b[f"u_{part}"])
     if tl is not None:
         b.update({"X_test_last": sc(tl[0]), "y_test_last": tl[1], "u_test_last": tl[2]})
     return b
@@ -115,7 +139,49 @@ def last_index(units: np.ndarray) -> np.ndarray:
     return np.flatnonzero(np.r_[units[1:] != units[:-1], True])
 
 
-def continuous_metrics(y, p, units) -> dict:
+SKILL_HORIZONS = (1, 10, 30)
+
+
+def trajectory_skill(y, p, units, times=None, horizons=SKILL_HORIZONS) -> dict:
+    """
+    Horizon-h trajectory consistency and its skill against the constant predictor.
+
+    Predictions are first averaged per (unit, cycle) (cruise data has many windows per flight;
+    cycle-level data has one), then for every pair of cycles h apart in the same unit:
+      tce_h{h}       mean |(p_{c+h} - p_c) - (y_{c+h} - y_c)|     (h = 1: the window TCE on cycle data)
+      tce_h{h}_ref   mean |y_{c+h} - y_c| = tce_h of ANY constant predictor (e.g. MeanRUL)
+      tce_skill_h{h} 1 - tce_h / tce_h_ref: 1 = predicted changes match the true ones exactly,
+                     0 = no better than never changing the prediction, < 0 = worse (jitter exceeds
+                     the true change). Unlike TCE itself, it cannot be won by a constant predictor.
+    """
+    y, p, units = np.asarray(y, float), np.asarray(p, float), np.asarray(units).astype(np.int64)
+    times = cycle_index(units) if times is None else np.asarray(times).astype(np.int64)
+    out = {}
+    if len(y) < 2:
+        return out
+    order = np.lexsort((times, units))
+    u, t, ys, ps = units[order], times[order], y[order], p[order]
+    brk = np.flatnonzero(np.r_[True, (u[1:] != u[:-1]) | (t[1:] != t[:-1])])
+    cnt = np.diff(np.r_[brk, len(u)])
+    U, T = u[brk], t[brk]
+    Y, P = np.add.reduceat(ys, brk) / cnt, np.add.reduceat(ps, brk) / cnt
+    key = U * 10_000_000 + T
+    for h in horizons:
+        j = np.searchsorted(key, key + h)
+        ok = j < len(key)
+        ok[ok] = key[j[ok]] == key[ok] + h
+        if not ok.any():
+            continue
+        i, jj = np.flatnonzero(ok), j[ok]
+        dy, dp = Y[jj] - Y[i], P[jj] - P[i]
+        tce_h, ref = float(np.mean(np.abs(dp - dy))), float(np.mean(np.abs(dy)))
+        out[f"tce_h{h}"] = tce_h
+        out[f"tce_h{h}_ref"] = ref
+        out[f"tce_skill_h{h}"] = 1.0 - tce_h / ref if ref > 0 else float("nan")
+    return out
+
+
+def continuous_metrics(y, p, units, times=None) -> dict:
     y, p, units = np.asarray(y, float), np.asarray(p, float), np.asarray(units)
     d = p - y
     crit = y <= CRITICAL_RUL
@@ -143,6 +209,7 @@ def continuous_metrics(y, p, units) -> dict:
     }
     return {
         **out_stab,
+        **trajectory_skill(y, p, units, times),
         "rmse": float(np.sqrt(mean_squared_error(y, p))),
         "mae": float(mean_absolute_error(y, p)),
         "r2": float(r2_score(y, p)) if len(y) > 1 and np.ptp(y) > 0 else float("nan"),
@@ -212,10 +279,10 @@ def last_metrics(y, p, units) -> dict:
 # --------------------------------------------------------------------------- #
 
 
-def _predict(model, X, units):
+def _predict(model, X, units, times=None):
     p = np.maximum(np.asarray(model.predict(X), dtype=float).ravel(), 0.0)
     if hasattr(model, "postprocess"):
-        p = np.maximum(model.postprocess(p, units), 0.0)
+        p = np.maximum(model.postprocess(p, units, times=times), 0.0)
     return p
 
 
@@ -224,21 +291,21 @@ def evaluate(model, b: dict, return_predictions: bool = False):
     t0 = time.time()
     if getattr(model, "uses_units", False):
         model.fit(b["X_train"], b["y_train"], b["X_val"], b["y_val"],
-                  units=b["u_train"], val_units=b["u_val"])
+                  units=b["u_train"], val_units=b["u_val"], val_times=b.get("t_val"))
     else:
         model.fit(b["X_train"], b["y_train"], b["X_val"], b["y_val"])
     fit_s = time.time() - t0
 
-    pv = _predict(model, b["X_val"], b["u_val"])
-    pt = _predict(model, b["X_test"], b["u_test"])
-    row = continuous_metrics(b["y_test"], pt, b["u_test"])
+    pv = _predict(model, b["X_val"], b["u_val"], b.get("t_val"))
+    pt = _predict(model, b["X_test"], b["u_test"], b.get("t_test"))
+    row = continuous_metrics(b["y_test"], pt, b["u_test"], b.get("t_test"))
     row.update(prognostic_metrics(b["y_test"], pt, b["u_test"], cap=float(np.max(b["y_train"]))))
     row["val_rmse"] = float(np.sqrt(np.mean((pv - b["y_val"]) ** 2)))
     if b["last_window_eval"]:
         if b["last_from_cont"]:
             row.update(last_metrics(b["y_test"], pt, b["u_test"]))
         elif "X_test_last" in b:
-            pl = _predict(model, b["X_test_last"], b["u_test_last"])
+            pl = _predict(model, b["X_test_last"], b["u_test_last"], cycle_index(b["u_test_last"]))
             row.update(last_metrics(b["y_test_last"], pl, b["u_test_last"]))
     row["fit_seconds"] = round(fit_s, 2)
     row["seconds"] = round(time.time() - t0, 2)
@@ -250,5 +317,6 @@ def evaluate(model, b: dict, return_predictions: bool = False):
         row["kalman_q"] = f"{model.kalman_[0]:g}/{model.kalman_[1]:g}"
     if return_predictions:
         return row, {"y": b["y_test"].astype(np.float32), "p": pt.astype(np.float32),
-                     "u": np.asarray(b["u_test"]).astype(np.int64)}
+                     "u": np.asarray(b["u_test"]).astype(np.int64),
+                     "t": np.asarray(b.get("t_test", cycle_index(b["u_test"]))).astype(np.int64)}
     return row
