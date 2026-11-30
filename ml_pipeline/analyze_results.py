@@ -137,6 +137,74 @@ def pareto_plot(tab: pd.DataFrame, skill_col: str, path: Path):
     plt.close(fig)
 
 
+def cruise_diagnostics(cr: pd.DataFrame, run_dir: Path, out: Path, res: dict) -> list[str]:
+    """Validation-test gap, per-test-unit errors (from saved predictions) and the STAR training recipe."""
+    rep = []
+    trained = cr[~cr.model.isin(["MeanRUL"])]
+    if "val_rmse" in trained.columns:
+        g = trained.groupby(["dataset", "model"])[["val_rmse", "rmse"]].mean().reset_index()
+        rows = []
+        for ds, d in g.groupby("dataset"):
+            rho = stats.spearmanr(d.val_rmse, d.rmse).correlation if len(d) > 2 else float("nan")
+            deep = d[~d.model.isin(["Ridge", "STAR"])]
+            rows.append({"dataset": ds, "val_rmse": deep.val_rmse.mean(), "test_rmse": deep.rmse.mean(),
+                         "gap": deep.rmse.mean() / deep.val_rmse.mean(), "spearman_val_test": rho,
+                         "val_best": d.loc[d.val_rmse.idxmin(), "model"], "test_best": d.loc[d.rmse.idxmin(), "model"]})
+        gap = pd.DataFrame(rows)
+        gap.to_csv(out / "cruise_val_test_gap.csv", index=False)
+        res["cruise_val_test_gap"] = gap.to_dict(orient="records")
+        rep += ["", "Validation-test gap (mean over the neural models except STAR; Spearman = rank agreement of "
+                "validation and test RMSE over all trained models). A large gap with low rank agreement means the "
+                "held-out dev units do not represent the test units:", "",
+                "| Dataset | val RMSE | test RMSE | test / val | Spearman(val, test) | best on val | best on test |",
+                "|---|---|---|---|---|---|---|"]
+        for r in gap.itertuples():
+            rep.append(f"| {r.dataset} | {r.val_rmse:.2f} | {r.test_rmse:.2f} | {r.gap:.2f} | "
+                       f"{r.spearman_val_test:+.2f} | {r.val_best} | {r.test_best} |")
+    # per test unit, from OUT/predictions/<dataset>/<model>__s<seed>.npz
+    recs = []
+    for r in trained.itertuples():
+        f = run_dir / "predictions" / str(r.dataset) / f"{r.model}__s{int(r.seed)}.npz"
+        if not f.exists():
+            continue
+        z = np.load(f)
+        y, pr, u = z["y"], z["p"], z["u"]
+        for un in np.unique(u):
+            m = u == un
+            e = pr[m] - y[m]
+            recs.append({"dataset": r.dataset, "model": r.model, "seed": r.seed, "unit": int(un), "n": int(m.sum()),
+                         "rmse": float(np.sqrt(np.mean(e ** 2))), "bias": float(np.mean(e)),
+                         "sse": float(np.sum(e ** 2))})
+    if recs:
+        pu = pd.DataFrame(recs).groupby(["dataset", "model", "unit"])[["n", "rmse", "bias", "sse"]].mean().reset_index()
+        pu.to_csv(out / "cruise_per_unit.csv", index=False)
+        deep = pu[~pu.model.isin(["Ridge", "STAR"])]
+        u_tab = deep.groupby(["dataset", "unit"]).agg(n=("n", "first"), rmse=("rmse", "mean"), bias=("bias", "mean"),
+                                                       sse=("sse", "mean")).reset_index()
+        u_tab["sse_share"] = u_tab.sse / u_tab.groupby("dataset").sse.transform("sum")
+        rep += ["", "Per test unit (mean over the neural models except STAR and over seeds; bias < 0 = RUL "
+                "under-predicted; `cruise_per_unit.csv` has every model):", "",
+                "| Dataset | unit | windows | RMSE | bias | share of squared error |", "|---|---|---|---|---|---|"]
+        for r in u_tab.itertuples():
+            rep.append(f"| {r.dataset} | {r.unit} | {int(r.n)} | {r.rmse:.2f} | {r.bias:+.2f} | {r.sse_share:.0%} |")
+    # STAR recipe transparency: the shared-recipe runs that were replaced
+    before = run_dir / "runs.before_rerun.csv"
+    if "recipe" in cr.columns and before.exists():
+        old = pd.read_csv(before)
+        old = old[(old.status == "ok") & (old.model == "STAR")]
+        const = cr[cr.model == "MeanRUL"].groupby("dataset").val_rmse.mean()
+        if len(old) and len(const):
+            ratio = old.val_rmse / old.dataset.map(const)
+            new = cr[cr.model == "STAR"]
+            rep += ["", f"STAR training recipe on the cruise track: with the shared recipe (lr 1e-3, no warmup) "
+                    f"{int((ratio >= 0.8).sum())} of {len(old)} STAR runs collapsed to a near-constant predictor "
+                    f"(validation RMSE >= 0.8 x the constant predictor's; mean test RMSE {old.rmse.mean():.2f}). "
+                    f"The table above uses linear warmup over 2 epochs and lr 5e-4 for STAR only "
+                    f"(mean test RMSE {new.rmse.mean():.2f}); the shared-recipe runs are kept in "
+                    f"`cruise/runs.before_rerun.csv`."]
+    return rep
+
+
 def friedman(df: pd.DataFrame):
     means = df.groupby(["dataset", "model"])["rmse"].mean().unstack()
     means = means.dropna(axis=1)  # models present on every dataset
@@ -510,6 +578,7 @@ def main():
             for mdl, r in st.iterrows():
                 rep.append(f"| {mdl} | {r.rmse:.2f} | " + " | ".join(
                     "–" if pd.isna(r[c]) else (f"{r[c]:.3f}" if c == "tce" else f"{r[c]:+.3f}") for c in sk_c) + " |")
+            rep += cruise_diagnostics(cr, Path(a.cruise_runs).parent, out, res)
 
     (out / "stats.json").write_text(json.dumps(res, indent=2, default=float))
     (out / "REPORT.md").write_text("\n".join(rep) + "\n", encoding="utf-8")

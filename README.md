@@ -21,6 +21,11 @@ Full specification: **[BENCHMARK.md](BENCHMARK.md)**. Paper framing, claims and 
 
 ## Run on Google Colab (T4 GPU)
 
+**v3.1 STAR fix (re-runs only STAR on the cruise track, ~1.5 h of T4):** open
+[`colab_star_fix.ipynb`](colab_star_fix.ipynb): Run all once on a **CPU** runtime (builds the N-CMAPSS cruise cache
+in Drive, no GPU quota), then once on a **T4** runtime (gate run, 3 seeds in parallel, merge, analysis).
+
+
 1. Open [`colab_run.ipynb`](colab_run.ipynb) in Colab (File → Open notebook → GitHub, or upload it).
 2. Runtime → Change runtime type → **T4 GPU**.
 3. Run all cells and approve the Google Drive pop-up with **any Google account**. The code comes

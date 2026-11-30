@@ -163,16 +163,65 @@ def make_windows(unit, cycle, rul, cap, T=WINDOW, stride=STRIDE):
     return ends, np.minimum(rul[ends], cap).astype(np.float32), unit[ends], cycle[ends]
 
 
+CACHE_KEYS = ("rows_tr", "ends_tr", "y_tr", "u_tr", "c_tr", "rows_va", "ends_va", "y_va", "u_va", "c_va",
+              "rows_te", "ends_te", "y_te", "u_te", "c_te", "names")
+
+
+def cache_file(dataset: str) -> Path | None:
+    """$CRB_CRUISE_CACHE/cruise_<dataset>.npz, or None when no cache directory is configured."""
+    d = os.environ.get("CRB_CRUISE_CACHE")
+    return Path(d) / f"cruise_{dataset}.npz" if d else None
+
+
+def _from_cache(f: Path, cap: float):
+    """The exact scaled float32 rows / window ends / labels of a previous build (no .h5 needed)."""
+    z = np.load(f, allow_pickle=False)
+    if (str(z["mask_sha256"]) != MASK_SHA256 or int(z["window"]) != WINDOW or int(z["stride"]) != STRIDE
+            or float(z["cap"]) != cap):
+        return None
+    out = []
+    for s in ("tr", "va", "te"):
+        out.append((WindowSet(z[f"rows_{s}"], z[f"ends_{s}"], WINDOW), z[f"y_{s}"], z[f"u_{s}"], z[f"c_{s}"]))
+    return out, [str(x) for x in z["names"]]
+
+
+def _to_cache(f: Path, parts, names, cap: float):
+    f.parent.mkdir(parents=True, exist_ok=True)
+    arrs = {"mask_sha256": np.array(MASK_SHA256), "window": np.array(WINDOW), "stride": np.array(STRIDE),
+            "cap": np.array(cap), "names": np.array(names)}
+    for s, (ws, y, u, c) in zip(("tr", "va", "te"), parts):
+        arrs.update({f"rows_{s}": ws.rows, f"ends_{s}": ws.ends, f"y_{s}": y, f"u_{s}": u, f"c_{s}": c})
+    tmp = f.with_name(f.stem + ".part.npz")
+    np.savez(tmp, **arrs)
+    os.replace(tmp, f)
+
+
 def load_cruise_bundle(filename: str, quick: bool = False) -> dict:
-    """CRB bundle (same keys as benchmark.build_bundle) with lazy WindowSets."""
+    """CRB bundle (same keys as benchmark.build_bundle) with lazy WindowSets.
+
+    With $CRB_CRUISE_CACHE set, the scaled rows and windows are read from / written to
+    $CRB_CRUISE_CACHE/cruise_<dataset>.npz (bit-identical to a fresh build), so a GPU session does not
+    need the 15 GB N-CMAPSS download once the cache was built (e.g. on a CPU runtime)."""
+    dataset = filename.replace("N-CMAPSS_", "").replace(".h5", "")
+    cap = float(ETA5_CAPS[dataset])
+    cf = cache_file(dataset)
+    cached = _from_cache(cf, cap) if cf is not None and cf.exists() else None
+    if cached is not None:
+        (Xtr, ytr, utr, ctr), (Xva, yva, uva, cva), (Xte, yte, ute, cte) = cached[0]
+        names = cached[1]
+        print(f"[cruise] {dataset}: loaded cache {cf}", flush=True)
+        return _finish(dataset, names, cap, quick, Xtr, ytr, utr, ctr, Xva, yva, uva, cva, Xte, yte, ute, cte)
+    return _build(filename, dataset, cap, quick, cf)
+
+
+def _build(filename, dataset, cap, quick, cf):
     from .ablation_data import _unit_splits  # same deterministic unit split as the other N-CMAPSS sets
 
     root = Path(os.environ.get("NCMAPSS_DIR", Path(__file__).resolve().parents[2] / "N-CMAPSS" / "data_set"))
     path = root / filename
     if not path.exists():
-        raise FileNotFoundError(f"{path} (download N-CMAPSS with run_pipeline.py --with-ncmapss)")
-    dataset = filename.replace("N-CMAPSS_", "").replace(".h5", "")
-    cap = float(ETA5_CAPS[dataset])
+        raise FileNotFoundError(f"{path} (download N-CMAPSS with run_pipeline.py --with-ncmapss, "
+                                f"or point CRB_CRUISE_CACHE at a built cache)")
     mask = ensure_mask()
 
     Xd, yd, ud, cd, names = read_cruise_rows(path, "dev", mask, dataset)
@@ -192,7 +241,13 @@ def load_cruise_bundle(filename: str, quick: bool = False) -> dict:
     Xva, yva, uva, cva = part(Xd[va], yd[va], ud[va], cd[va])
     Xte, yte, ute, cte = part(Xt, yt, ut, ct)
     del Xd, Xt
+    if cf is not None:
+        _to_cache(cf, [(Xtr, ytr, utr, ctr), (Xva, yva, uva, cva), (Xte, yte, ute, cte)], names, cap)
+        print(f"[cruise] {dataset}: wrote cache {cf}", flush=True)
+    return _finish(dataset, names, cap, quick, Xtr, ytr, utr, ctr, Xva, yva, uva, cva, Xte, yte, ute, cte)
 
+
+def _finish(dataset, names, cap, quick, Xtr, ytr, utr, ctr, Xva, yva, uva, cva, Xte, yte, ute, cte):
     def head(ws, *arrs, n):
         return (ws.take(np.arange(min(n, len(ws)))), *(a[:n] for a in arrs))
 

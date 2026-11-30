@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import json
 import sys
 import time
@@ -65,6 +66,12 @@ DEFAULT_MODELS = BASELINES + PUBLISHED_SOTA + PROPOSED + METHOD_ABLATION
 CRUISE_MODELS = ["MeanRUL", "Ridge", "LSTM", "TCN", "Transformer", "TSMixer", "DAST", "STAR",
                  "CATT", "CATT+TCT", "TCN+TCT", "TCN+Smooth", "Transformer+Smooth", "TSMixer+Smooth"]
 CRUISE_TRAIN_PER_EPOCH = 32768  # windows visited per epoch on the cruise track (random subset each epoch)
+# STAR on the cruise track: with the shared recipe (lr 1e-3, no warmup) 13 of 15 STAR runs collapsed to a
+# constant predictor (validation RMSE >= 0.8 x the constant predictor's), which no other architecture did.
+# Its 20 post-LN attention blocks over 256-step windows need the usual Transformer warmup; this recipe is
+# used for STAR on the cruise track only (the cycle-level STAR runs did not collapse and are unchanged).
+CRUISE_STAR_RECIPE = dict(lr=5e-4, warmup_epochs=2)
+COLLAPSE_RATIO = 0.8  # --gate: validation RMSE >= this x the constant predictor's = collapsed
 OPTIONAL_MODELS = ["RandomForest"]      # slow on Colab's 2 CPU cores
 # TCT component ablation (run into a separate output folder, compared against CATT / CATT+TCT):
 # each variant changes exactly one thing relative to CATT+TCT.
@@ -110,9 +117,11 @@ SMOOTH_ONLY = {
 
 def make_model(name: str, seed: int, bundle: dict, epochs: int, patience: int):
     deep = dict(epochs=epochs, patience=patience, seed=seed)
+    star = {}
     if getattr(bundle["X_train"], "is_lazy", False):
         deep["max_train_per_epoch"] = CRUISE_TRAIN_PER_EPOCH
         deep["amp"] = True  # float16 autocast on CUDA for the 256-step cruise windows (whole track)
+        star = CRUISE_STAR_RECIPE
     cond = {"cond_idx": bundle["cond_idx"]}
     registry = {
         "MeanRUL": lambda: ConstantModel("regression"),
@@ -129,19 +138,22 @@ def make_model(name: str, seed: int, bundle: dict, epochs: int, patience: int):
         "CATT+TCT": lambda: DeepRUL("catt", cond, **deep, **TCT),
         "TCN+TCT": lambda: DeepRUL("tcn", {}, **deep, **TCT),
         "DAST": lambda: DeepRUL("dast", {}, **deep),
-        "STAR": lambda: DeepRUL("star", {}, **deep),
+        "STAR": lambda: DeepRUL("star", {}, **deep, **star),
         "TSMixer": lambda: DeepRUL("tsmixer", {}, **deep),
     }
     for abl_name, abl_cfg in TCT_ABLATION.items():
         registry[abl_name] = (lambda cfg=abl_cfg: DeepRUL("catt", cond, **deep, **cfg))
     for sm_name, (arch, uses_cond, kw) in SMOOTH_ONLY.items():
         registry[sm_name] = (lambda a=arch, c=uses_cond, k=kw:
-                             DeepRUL(a, {**k, **(cond if c else {})}, **deep, smoothing="auto"))
+                             DeepRUL(a, {**k, **(cond if c else {})}, **deep, **(star if a == "star" else {}),
+                                     smoothing="auto"))
     for pb_name, (arch, cfg) in PUBLISHED_BASELINES.items():
         registry[pb_name] = (lambda a=arch, c=cfg: DeepRUL(a, {}, **deep, **c))
     if name not in registry:
         raise SystemExit(f"Unknown model {name!r}. Available: {', '.join(registry)}")
-    return registry[name]()
+    model = registry[name]()
+    model.recipe = "warmup2-lr5e-4" if star and getattr(model, "arch", None) == "star" else "shared"
+    return model
 
 
 # --------------------------------------------------------------------------- #
@@ -228,6 +240,12 @@ def main():
     ap.add_argument("--fresh", action="store_true", help="ignore existing runs.csv (do not resume)")
     ap.add_argument("--no-save-predictions", action="store_true",
                     help="do not save per-window test predictions (OUT/predictions/<dataset>/<model>__s<seed>.npz)")
+    ap.add_argument("--rerun", action="store_true",
+                    help="retrain the selected datasets x models x seeds even if finished (old rows are "
+                         "replaced; runs.csv is backed up to runs.before_rerun.csv first)")
+    ap.add_argument("--gate", action="store_true",
+                    help=f"stop (exit 3) if the first trained deep run collapses: validation RMSE >= "
+                         f"{COLLAPSE_RATIO} x the constant predictor's")
     args = ap.parse_args()
 
     if args.quick:
@@ -246,6 +264,15 @@ def main():
     if not runs.empty:
         runs = runs[runs["status"] == "ok"].copy()  # failed runs are retried
         done = set(zip(runs["dataset"], runs["model"], runs["seed"].astype(int)))
+    if args.rerun and not runs.empty:
+        redo = {(d, m, s) for d in args.datasets for m in args.models for s in args.seeds}
+        drop = [k in redo for k in zip(runs["dataset"], runs["model"], runs["seed"].astype(int))]
+        if any(drop):
+            shutil.copyfile(runs_path, out / "runs.before_rerun.csv")
+            print(f"[rerun] retraining {sum(drop)} finished run(s); backup: {out / 'runs.before_rerun.csv'}")
+            runs = runs[[not x for x in drop]].copy()
+            done -= redo
+    gate_pending = args.gate
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     gpu = torch.cuda.get_device_name(0) if device == "cuda" else "none"
@@ -292,6 +319,8 @@ def main():
                     pdir.mkdir(parents=True, exist_ok=True)
                     np.savez_compressed(pdir / f"{model_name}__s{seed}.npz", **preds)
                 row["backend"] = getattr(model, "backend", "torch" if isinstance(model, DeepRUL) else "sklearn")
+                if isinstance(model, DeepRUL):
+                    row["recipe"] = getattr(model, "recipe", "shared")
                 row["status"] = "ok"
                 last = f" last={row['last_rmse']:.2f}" if "last_rmse" in row else ""
                 print(f"RMSE={row['rmse']:.2f} <=30:{row['rmse_critical']:.2f} TCE={row['tce']:.2f}{last} "
@@ -308,6 +337,27 @@ def main():
             pd.DataFrame(rows).to_csv(tmp, index=False)
             os.replace(tmp, runs_path)
             build_leaderboards(pd.DataFrame(rows), out, args.quick)
+            if gate_pending and row.get("status") == "ok" and row.get("backend") == "torch":
+                gate_pending = False
+                yv, yt = np.asarray(bundle["y_val"], float), np.asarray(bundle["y_train"], float)
+                const = float(np.sqrt(np.mean((yv - yt.mean()) ** 2)))
+                if const <= 1e-9:
+                    print("[gate] constant validation target -> cannot judge, gate skipped.", flush=True)
+                    continue
+                ratio = row["val_rmse"] / const
+                print(f"[gate] {model_name} {ds} seed {seed}: val RMSE {row['val_rmse']:.2f} vs constant "
+                      f"{const:.2f} (ratio {ratio:.2f})", flush=True)
+                if ratio >= COLLAPSE_RATIO:
+                    rows[-1]["status"] = f"error: gate collapse (val/constant {ratio:.2f})"  # retried next time
+                    pd.DataFrame(rows).to_csv(tmp, index=False)
+                    os.replace(tmp, runs_path)
+                    backup = out / "runs.before_rerun.csv"
+                    if args.rerun and backup.exists():
+                        shutil.copyfile(backup, runs_path)  # put the replaced runs back
+                        print(f"[gate] restored {runs_path} from {backup.name}", flush=True)
+                    print("[gate] COLLAPSED -> stopping before the remaining runs (exit 3).", flush=True)
+                    sys.exit(3)
+                print("[gate] passed -> continuing.", flush=True)
 
     all_runs = pd.DataFrame(rows)
     if all_runs.empty:

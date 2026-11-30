@@ -671,8 +671,11 @@ class DeepRUL:
                  monotonic: float = 0.0, multiview: float = 0.0, n_views: int = 2,
                  view_jitter: float = 0.03, view_scale: float = 0.05, view_mask: float = 0.1,
                  mvc_shift: int = 0, mvc_cons: float = 0.1, mvc_order: float = 0.2, mvc_margin: float = 0.5,
-                 max_train_per_epoch: int | None = None, amp: bool = False, device: str | None = None,
-                 verbose: bool = False):
+                 max_train_per_epoch: int | None = None, amp: bool = False, warmup_epochs: float = 0.0,
+                 device: str | None = None, verbose: bool = False):
+        # warmup_epochs > 0: the learning rate rises linearly from lr / steps to lr over that many
+        # epochs' worth of optimizer steps (standard for deep post-LN Transformer stacks)
+        self.warmup_epochs = warmup_epochs
         # amp: float16 autocast + gradient scaling on CUDA (used for the native-resolution cruise track only)
         self.amp = amp
         # max_train_per_epoch: if set, every epoch visits a fresh random subset of that many training
@@ -766,6 +769,9 @@ class DeepRUL:
         use_amp = bool(self.amp) and self.device.type == "cuda"
         scaler = torch.amp.GradScaler(self.device.type, enabled=use_amp)
         best, best_state, stale = float("inf"), None, 0
+        n_epoch = min(n, self.max_train_per_epoch) if self.max_train_per_epoch else n
+        warm = int(round(self.warmup_epochs * math.ceil(n_epoch / self.batch_size)))
+        step = 0
         for epoch in range(self.epochs):
             self.net.train()
             perm = torch.randperm(n, generator=gen).to(self.device)
@@ -776,6 +782,10 @@ class DeepRUL:
                 idx = perm[s : s + self.batch_size]
                 if len(idx) < 2:
                     continue
+                if step < warm:
+                    for g in opt.param_groups:
+                        g["lr"] = self.lr * (step + 1) / warm
+                step += 1
                 with torch.autocast(device_type=self.device.type, dtype=torch.float16, enabled=use_amp):
                     pred = self.net(X_t[idx])
                     err = pred - y_t[idx]

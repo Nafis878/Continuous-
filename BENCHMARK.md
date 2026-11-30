@@ -157,6 +157,18 @@ conservative. CruiseBench's published TSMixer/TCN/GRU/LSTM numbers are printed n
 Causal smoothing uses the elapsed cycle count between windows (0 within a flight), which is known online. The
 multi-view (MVC) and monotonicity baselines are defined on one-window-per-cycle data and are not run here.
 
+**STAR training recipe on this track.** With the shared recipe (lr 1e-3, no warmup) 13 of 15 STAR runs collapsed to
+a near-constant predictor (validation RMSE ≥ 0.8 × the constant predictor's), which no other architecture did;
+its 20 post-LN attention blocks over 256-step windows need the usual Transformer warmup. STAR therefore uses
+lr 5e-4 with linear warmup over 2 epochs on the cruise track only (`CRUISE_STAR_RECIPE`; the cycle-level STAR runs
+did not collapse and are unchanged). Each run records its `recipe`; the replaced runs stay in
+`cruise/runs.before_rerun.csv` and the report states both. The report also gives the validation–test gap and
+per-test-unit errors (`cruise_val_test_gap.csv`, `cruise_per_unit.csv`).
+
+**Cruise cache.** `ml_pipeline/build_cruise_cache.py` (CPU only) downloads N-CMAPSS once and stores the scaled
+cruise rows and windows (bit-identical to a fresh build) in `$CRB_CRUISE_CACHE`, so a GPU session can train on
+the cruise track without the 15 GB download. `colab_star_fix.ipynb` uses it for the STAR re-run.
+
 ## TCT component ablation
 
 `--with-tct-ablation` trains CATT+TCT variants that change exactly one thing: no consistency loss,
