@@ -32,7 +32,7 @@ import numpy as np
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 from sklearn.preprocessing import StandardScaler
 
-from datasets.ablation_data import load_raw_cmapss, load_raw_n_cmapss, load_raw_phm08
+from datasets.ablation_data import load_raw_cmapss, load_raw_n_cmapss, load_raw_phm08, load_raw_scania_tte
 from datasets.cruise import load_cruise_bundle
 from datasets.sequence_utils import build_windows_from_units
 from metrics import phm_score
@@ -53,6 +53,10 @@ DATASETS = {
     "NCMAPSS-DS05": lambda: load_raw_n_cmapss("N-CMAPSS_DS05.h5"),
     "NCMAPSS-DS07": lambda: load_raw_n_cmapss("N-CMAPSS_DS07.h5"),
 }
+# Field data, not a turbofan: SCANIA Component X trucks with an in-study repair (time-to-repair as RUL).
+# Readouts are irregular in time, so the pack declares `time_col`: smoothing/Kalman priors decrease by the real
+# elapsed time and Skill@h pairs readouts h steps apart. Not part of the default ten-data-set benchmark.
+FIELD_DATASETS = {"SCANIA-TTE": lambda: load_raw_scania_tte(continuous=True)}
 # N-CMAPSS cruise stage at native resolution (CruiseBench-eta5-W256-S10 protocol). Loaders return a
 # finished bundle (lazy windows); run them with --datasets CRUISE-DS01 ... (separate output folder).
 CRUISE_DATASETS = {
@@ -60,7 +64,7 @@ CRUISE_DATASETS = {
     for tag, f in (("DS01", "N-CMAPSS_DS01-005.h5"), ("DS02", "N-CMAPSS_DS02-006.h5"),
                    ("DS03", "N-CMAPSS_DS03-012.h5"), ("DS05", "N-CMAPSS_DS05.h5"), ("DS07", "N-CMAPSS_DS07.h5"))
 }
-ALL_DATASETS = {**DATASETS, **CRUISE_DATASETS}
+ALL_DATASETS = {**DATASETS, **CRUISE_DATASETS, **FIELD_DATASETS}
 
 
 def _windows(df, feats, seq_len):
@@ -124,6 +128,20 @@ def build_bundle(pack: dict, quick: bool = False) -> dict:
         b[f"t_{part}"] = cycle_index(b[f"u_{part}"])
     if tl is not None:
         b.update({"X_test_last": sc(tl[0]), "y_test_last": tl[1], "u_test_last": tl[2]})
+    tcol = pack.get("time_col")
+    if tcol:  # irregular sampling: real elapsed time for post-processing, readout index for Skill@h
+        def _times(df):
+            return _windows(df, [tcol], seq)[0][:, -1, 0].astype(np.float64)
+        srcs = {"train": pack["train_df"], "val": pack["val_df"],
+                "test": pack["test_cont_df"] if has_cont_df else pack["test_df"]}
+        for part, df in srcs.items():
+            t = _times(df)
+            if quick:
+                t = t[: len(b[f"y_{part}"])]
+            b[f"c_{part}"] = b[f"t_{part}"]
+            b[f"t_{part}"] = t
+        if tl is not None:
+            b["t_test_last"] = _times(pack["test_df"])[: len(tl[1])]
     return b
 
 
@@ -298,14 +316,15 @@ def evaluate(model, b: dict, return_predictions: bool = False):
 
     pv = _predict(model, b["X_val"], b["u_val"], b.get("t_val"))
     pt = _predict(model, b["X_test"], b["u_test"], b.get("t_test"))
-    row = continuous_metrics(b["y_test"], pt, b["u_test"], b.get("t_test"))
+    row = continuous_metrics(b["y_test"], pt, b["u_test"], b.get("c_test", b.get("t_test")))
     row.update(prognostic_metrics(b["y_test"], pt, b["u_test"], cap=float(np.max(b["y_train"]))))
     row["val_rmse"] = float(np.sqrt(np.mean((pv - b["y_val"]) ** 2)))
     if b["last_window_eval"]:
         if b["last_from_cont"]:
             row.update(last_metrics(b["y_test"], pt, b["u_test"]))
         elif "X_test_last" in b:
-            pl = _predict(model, b["X_test_last"], b["u_test_last"], cycle_index(b["u_test_last"]))
+            pl = _predict(model, b["X_test_last"], b["u_test_last"],
+                          b.get("t_test_last", cycle_index(b["u_test_last"])))
             row.update(last_metrics(b["y_test_last"], pl, b["u_test_last"]))
     row["fit_seconds"] = round(fit_s, 2)
     row["seconds"] = round(time.time() - t0, 2)
@@ -318,5 +337,6 @@ def evaluate(model, b: dict, return_predictions: bool = False):
     if return_predictions:
         return row, {"y": b["y_test"].astype(np.float32), "p": pt.astype(np.float32),
                      "u": np.asarray(b["u_test"]).astype(np.int64),
-                     "t": np.asarray(b.get("t_test", cycle_index(b["u_test"]))).astype(np.int64)}
+                     "t": np.asarray(b.get("c_test", b.get("t_test", cycle_index(b["u_test"])))).astype(np.int64),
+                     **({"time": np.asarray(b["t_test"]).astype(np.float32)} if "c_test" in b else {})}
     return row

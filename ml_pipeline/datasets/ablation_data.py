@@ -167,6 +167,7 @@ def load_raw_scania_tte(
     max_vehicles: int = 3000,
     max_windows_per_vehicle: int = 5,
     rul_cap: float = 100.0,
+    continuous: bool = False,
 ) -> dict:
     """
     SCANIA as TTE/RUL regression on train vehicles only (true event times).
@@ -257,6 +258,8 @@ def load_raw_scania_tte(
         # Colab RAM); pass max_windows_per_vehicle=None for every window.
         "max_windows_per_vehicle": max_windows_per_vehicle,
         "note": "TTE regression on repaired train vehicles only; held-out vehicles cut at 3 random readouts before repair.",
+        # continuous benchmark track: real elapsed time between readouts (irregular sampling)
+        **({"time_col": "time_step"} if continuous else {}),
     }
 
 
